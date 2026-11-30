@@ -1,0 +1,16 @@
+{
+  "job": {
+    "name": "gpu-training-example",
+    "command": ["torchrun", "--standalone", "--nproc-per-node=2", "/srv/complexity/train.py"],
+    "directory": "/srv/complexity",
+    "log_path": "/srv/complexity/logs/train-%j.log"
+  },
+  "resources": {
+    "nodes": 1,
+    "gpus_per_node": 2,
+    "cpus_per_node": 16,
+    "memory_gib_per_node": 128,
+    "walltime_minutes": 60
+  },
+  "slurm": {}
+}
