@@ -417,8 +417,8 @@ def _device_policy(device, precision):
     """Check authored runtime settings without initializing any hardware."""
     device = torch.device(device)
     if device.type not in {"cpu", "cuda"} or (device.type == "cpu" and precision != "fp32"):
-        raise ValueError("DDP SFT supports CPU/fp32 or CUDA/fp32,bf16")
-    if precision not in {"fp32", "bf16"}:
+        raise ValueError("DDP SFT supports CPU/fp32 or CUDA/nvfp4,bf16,fp32")
+    if precision not in {"fp32", "bf16", "nvfp4"}:
         raise ValueError("Invalid DDP precision")
     return device
 
@@ -455,7 +455,7 @@ def run_distributed_sft(
     eval_max_batches=None,
     save_every=100,
     gradient_checkpointing=True,
-    precision="fp32",
+    precision="nvfp4",
     migrate_single=False,
 ):
     """Run one declared reference batch per rank under an existing torchrun job."""
@@ -598,6 +598,9 @@ def _run(
 
     def initialize():
         model = load_sft_model(plan["checkpoint"]).to(device)
+        if precision == "nvfp4":
+            from .nvfp4 import prepare_nvfp4
+            prepare_nvfp4(model, device)
         if gradient_checkpointing:
             model.gradient_checkpointing_enable()
         optimizer, scheduler = _optimizer_schedule(model, plan)

@@ -99,6 +99,10 @@ rocm = [
     "liger-kernel>=0.5.0",  # exact fused linear+CE and Triton kernels; supports ROCm through Triton
 ]
 cpu = []
+# NVIDIA Blackwell / RTX 50 NVFP4 training; install the CUDA Torch wheel first.
+nvfp4 = [
+    "transformer-engine[pytorch]>=2.21.0",
+]
 fp8 = [
     "torchao>=0.7.0",
 ]

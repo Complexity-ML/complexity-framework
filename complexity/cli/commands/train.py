@@ -193,7 +193,7 @@ def run_training(
         False, "--distributed", "-d", help="Distributed execution (script-owned)"
     ),
     mixed_precision: str = typer.Option(
-        "bf16", "--precision", "-p", help="Precision: fp32, fp16, bf16"
+        "nvfp4", "--precision", "-p", help="Precision: nvfp4 (NVIDIA), bf16, fp16, fp32"
     ),
     wandb_project: Optional[str] = typer.Option(None, "--wandb", help="W&B project (script-owned)"),
     dry_run: bool = typer.Option(
@@ -205,8 +205,8 @@ def run_training(
     The historical command remains available. Its dry run uses the same strict
     validation as ``train validate`` and never selects or initializes a GPU.
     """
-    if mixed_precision not in {"fp32", "fp16", "bf16"}:
-        console.print(error("Invalid precision. Choose one of: fp32, fp16, bf16"))
+    if mixed_precision not in {"fp32", "fp16", "bf16", "nvfp4"}:
+        console.print(error("Invalid precision. Choose one of: nvfp4, bf16, fp16, fp32"))
         raise typer.Exit(1)
     report = _read_config(config)
     _report(report, False)
@@ -335,7 +335,7 @@ def create_config(
             "lr_scheduler": "cosine",
             "min_lr_ratio": 0.1,
             "grad_clip": 1.0,
-            "precision": "bf16",
+            "precision": "nvfp4",
             "checkpoint_dir": "checkpoints",
             "save_steps": 1000,
             "save_total_limit": 5,

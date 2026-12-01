@@ -35,7 +35,7 @@ class TrainerConfig:
     warmup_steps: int = 1000
     scheduler: str = "cosine"
     gradient_clip: float = 1.0
-    precision: str = "bf16"
+    precision: str = "nvfp4"
     output_dir: str = "outputs"
     num_workers: int = 0
     resume_from: Optional[str] = None

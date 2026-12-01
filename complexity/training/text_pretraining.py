@@ -266,7 +266,7 @@ def build_replay_command(
         "lr": 3e-4,
         "warmup-tokens": 1_000_000_000,
         "lr-scheduler": "wsd",
-        "precision": "bf16",
+        "precision": "nvfp4",
         "distributed-mode": "ddp",
         "optimizer": "adamw",
         "use-custom-kernels": "auto",

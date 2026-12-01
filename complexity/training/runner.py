@@ -223,7 +223,7 @@ class TrainRunner:
         default_gradient_accumulation: int = 1,
         default_gradient_checkpointing: bool = True,
         default_save_steps: int = 1000,
-        default_distributed_mode: str = "fsdp",
+        default_distributed_mode: str = "ddp",
         optimizer_type: str = "adamw",
         label_smoothing: float = 0.1,
         z_loss: float = 0.0,
@@ -365,7 +365,7 @@ class TrainRunner:
             help="FSDP shards the model; DDP replicates it and is faster for small models.",
         )
         p.add_argument("--wandb", type=str, default=None)
-        p.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"])
+        p.add_argument("--precision", type=str, default="nvfp4", choices=["nvfp4", "bf16", "fp16", "fp32"])
         p.add_argument(
             "--gradient-checkpointing",
             action="store_true",

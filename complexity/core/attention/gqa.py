@@ -187,6 +187,8 @@ class GroupedQueryAttention(AttentionBase):
         """
 
         projections = (self.k_proj, self.q_proj, self.v_proj)
+        if any(getattr(projection, "uses_nvfp4", False) for projection in projections):
+            return tuple(projection(hidden_states) for projection in projections)
         lora_projections = tuple(
             getattr(projection, "is_lora_adapter", False) for projection in projections
         )

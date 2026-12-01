@@ -386,6 +386,9 @@ def sft_loss(model, batch: dict[str, torch.Tensor], *, chunk_tokens: int = 256) 
 
 def _autocast(model, precision):
     device = next(model.parameters()).device
+    if precision == "nvfp4":
+        from .nvfp4 import nvfp4_autocast
+        return nvfp4_autocast(model)
     return (
         torch.autocast(device_type="cuda", dtype=torch.bfloat16)
         if precision == "bf16" and device.type == "cuda"
@@ -743,7 +746,7 @@ def run_sft(
     eval_max_batches: int | None = None,
     save_every: int = 100,
     gradient_checkpointing: bool = True,
-    precision: str = "fp32",
+    precision: str = "nvfp4",
 ) -> dict:
     """Explicit single-device experiment; a step limit preserves full LR horizon.
 
@@ -755,8 +758,8 @@ def run_sft(
     device = torch.device(device)
     if device.type not in {"cpu", "mps", "cuda"}:
         raise ValueError("Local SFT requires explicit CPU, MPS or CUDA device")
-    if precision not in {"fp32", "bf16"} or (precision == "bf16" and device.type != "cuda"):
-        raise ValueError("BF16 autocast is supported only on CUDA; CPU/MPS require fp32")
+    if precision not in {"fp32", "bf16", "nvfp4"} or (precision in {"bf16", "nvfp4"} and device.type != "cuda"):
+        raise ValueError("NVFP4/BF16 training is supported only on CUDA; CPU/MPS require explicit fp32")
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; refusing a silent device fallback")
     if precision == "bf16" and not torch.cuda.is_bf16_supported():
@@ -818,6 +821,9 @@ def run_sft(
     random.seed(plan["seed"])
     np.random.seed(plan["seed"])
     model = load_sft_model(plan["checkpoint"]).to(device)
+    if precision == "nvfp4":
+        from .nvfp4 import prepare_nvfp4
+        prepare_nvfp4(model, device)
     if gradient_checkpointing:
         model.gradient_checkpointing_enable()
     optimizer, scheduler = _optimizer_schedule(model, plan)
@@ -1000,8 +1006,8 @@ def load_sft_config(path: str | Path) -> tuple[dict, dict]:
         raise ValueError("SFT gradient_checkpointing must be a boolean")
     if "device" in execution and not isinstance(execution["device"], str):
         raise ValueError("SFT device must be a string")
-    if "precision" in execution and execution["precision"] not in {"fp32", "bf16"}:
-        raise ValueError("SFT precision must be fp32 or bf16")
+    if "precision" in execution and execution["precision"] not in {"fp32", "bf16", "nvfp4"}:
+        raise ValueError("SFT precision must be nvfp4, bf16 or fp32")
     config.setdefault("expert_lr_scale", 1.0)
     return build_sft_plan(**config), execution
 
@@ -1045,7 +1051,7 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", choices=["cpu", "mps", "cuda"])
-    parser.add_argument("--precision", choices=["fp32", "bf16"], default="fp32")
+    parser.add_argument("--precision", choices=["nvfp4", "bf16", "fp32"], default="nvfp4")
     parser.add_argument("--micro-batch-size", type=int, default=1)
     parser.add_argument(
         "--steps", type=int, help="Bounded optimizer-update benchmark; keep the full schedule"

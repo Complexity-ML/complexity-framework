@@ -148,6 +148,19 @@ class Trainer:
         else:
             self.device = torch.device("cpu")
 
+        if config.precision == "nvfp4":
+            if config.use_fsdp and self.distributed:
+                raise ValueError("NVFP4 currently supports single GPU or replicated DDP; set use_fsdp=False")
+            from .nvfp4 import prepare_nvfp4
+
+            # Move first, then bind device-local TE runtimes. Parameter identity
+            # is preserved, including when an optimizer was supplied by the caller.
+            if self.device.type != "cuda":
+                prepare_nvfp4(model, self.device)  # precise unsupported-device error
+            model = model.to(self.device)
+            coverage = prepare_nvfp4(model, self.device)
+            logger.info("NVFP4 Transformer Engine: %s", coverage)
+
         # Wrap model with FSDP if enabled
         if config.use_fsdp and self.distributed:
             precision = (
@@ -644,6 +657,9 @@ class Trainer:
 
     def _autocast_context(self):
         """Return the appropriate autocast context for this trainer/device."""
+        if self.config.precision == "nvfp4":
+            from .nvfp4 import nvfp4_autocast
+            return nvfp4_autocast(self.model)
         if self.config.precision in ["fp16", "bf16"]:
             dtype = torch.float16 if self.config.precision == "fp16" else torch.bfloat16
             if self.device.type == "cuda":

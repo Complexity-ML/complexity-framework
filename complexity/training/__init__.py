@@ -13,6 +13,8 @@ implementation paths are preserved.
 from importlib import import_module as _import_module
 
 _EXPORTS = {
+    "prepare_nvfp4": (".nvfp4", "prepare_nvfp4"),
+    "nvfp4_autocast": (".nvfp4", "nvfp4_autocast"),
     "Trainer": (".trainer", "Trainer"),
     "TrainingConfig": (".config", "TrainingConfig"),
     "MetricsTracker": (".metrics", "MetricsTracker"),

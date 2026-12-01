@@ -506,7 +506,7 @@ def test_early_stopping_can_require_multiple_complete_epochs():
 def test_step_limited_probe_retains_the_complete_lr_schedule_horizon(artifacts, tmp_path):
     plan = plan_for(artifacts, epochs=100)
     output = tmp_path / "probe"
-    result = run_sft(plan, output, device="cpu", steps=1)
+    result = run_sft(plan, output, precision="fp32", device="cpu", steps=1)
     state = torch.load(output / "step_000001" / "checkpoint.pt", weights_only=True)
     assert result["step"] == 1 and result["planned_updates"] == 200
     assert plan["warmup_updates"] == 6
@@ -559,8 +559,8 @@ def test_sft_bin_epoch_padding_preserves_every_batch_boundary(tmp_path):
 def test_sft_bin_resume_cursor_skips_completed_batches(artifacts, tmp_path):
     plan = plan_for(artifacts, epochs=2)
     output = tmp_path / "resume"
-    run_sft(plan, output, device="cpu", steps=1)
-    run_sft(plan, output, device="cpu", steps=2, resume=output / "latest")
+    run_sft(plan, output, precision="fp32", device="cpu", steps=1)
+    run_sft(plan, output, precision="fp32", device="cpu", steps=2, resume=output / "latest")
     records = [json.loads(row) for row in (output / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in records] == [1, 2]
     assert [row["epoch"] for row in records] == [1, 1]
@@ -570,8 +570,8 @@ def test_packed_sft_resume_cursor_skips_completed_batches(artifacts, tmp_path):
     plan = plan_for(artifacts, epochs=2, batch_size=2)
     assert plan["steps_per_epoch"] == 1
     output = tmp_path / "packed-resume"
-    run_sft(plan, output, device="cpu", steps=1)
-    run_sft(plan, output, device="cpu", steps=2, resume=output / "latest")
+    run_sft(plan, output, precision="fp32", device="cpu", steps=1)
+    run_sft(plan, output, precision="fp32", device="cpu", steps=2, resume=output / "latest")
     records = [json.loads(row) for row in (output / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in records] == [1, 2]
     assert [row["epoch"] for row in records] == [1, 2]
@@ -776,9 +776,9 @@ def test_sft_config_supports_automatic_complete_epoch_schedule(artifacts, tmp_pa
 def test_sft_native_state_supports_exact_resume(artifacts, tmp_path):
     plan = plan_for(artifacts)
     full, split = tmp_path / "full", tmp_path / "split"
-    run_sft(plan, full, device="cpu", steps=2)
-    run_sft(plan, split, device="cpu", steps=1)
-    run_sft(plan, split, device="cpu", steps=2, resume=split / "latest")
+    run_sft(plan, full, precision="fp32", device="cpu", steps=2)
+    run_sft(plan, split, precision="fp32", device="cpu", steps=1)
+    run_sft(plan, split, precision="fp32", device="cpu", steps=2, resume=split / "latest")
     expected = torch.load(full / "step_000002" / "checkpoint.pt", weights_only=True)
     actual = torch.load(split / "step_000002" / "checkpoint.pt", weights_only=True)
     assert actual["step"] == 2 and actual["scheduler"] == expected["scheduler"]
@@ -796,8 +796,8 @@ def test_sft_native_state_supports_exact_resume(artifacts, tmp_path):
 def test_sft_resume_rejects_a_packing_configuration_change(artifacts, tmp_path):
     plan = plan_for(artifacts)
     output = tmp_path / "run"
-    run_sft(plan, output, device="cpu", steps=1)
+    run_sft(plan, output, precision="fp32", device="cpu", steps=1)
     changed = copy.deepcopy(plan)
     changed["packing"] = "invented_without_eos"
     with pytest.raises(ValueError, match="identity"):
-        run_sft(changed, output, device="cpu", steps=2, resume=output / "latest")
+        run_sft(changed, output, precision="fp32", device="cpu", steps=2, resume=output / "latest")

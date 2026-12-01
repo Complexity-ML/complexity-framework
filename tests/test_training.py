@@ -39,9 +39,9 @@ class TestTrainer:
 
     def test_create_trainer(self):
         """Test creating trainer."""
-        from complexity.training import Trainer, TrainingConfig
-        from complexity.models import ComplexityModel
         from complexity.config import ModelConfig
+        from complexity.models import ComplexityModel
+        from complexity.training import Trainer, TrainingConfig
 
         model_config = ModelConfig(
             hidden_size=128,
@@ -54,6 +54,7 @@ class TestTrainer:
         model = ComplexityModel(model_config)
 
         training_config = TrainingConfig(
+            precision="fp32",
             max_steps=100,
             learning_rate=1e-4,
         )
@@ -403,9 +404,9 @@ class TestTrainer:
     @pytest.mark.skip(reason="Full training test - expensive")
     def test_train_step(self):
         """Test single training step."""
-        from complexity.training import Trainer, TrainingConfig
-        from complexity.models import ComplexityModel
         from complexity.config import ModelConfig
+        from complexity.models import ComplexityModel
+        from complexity.training import Trainer, TrainingConfig
 
         model_config = ModelConfig(
             hidden_size=128,
@@ -464,9 +465,9 @@ class TestLRScheduler:
 
     def test_get_scheduler(self):
         """Test getting LR scheduler."""
-        from complexity.training import get_lr_scheduler
-        from complexity.models import ComplexityModel
         from complexity.config import ModelConfig
+        from complexity.models import ComplexityModel
+        from complexity.training import get_lr_scheduler
 
         model_config = ModelConfig(
             hidden_size=128,
@@ -505,8 +506,9 @@ class TestCallbacks:
         assert callback.patience == 5
 
     def test_supervisor_progress_uses_default_stderr_tqdm(self, monkeypatch):
-        from complexity.training import TqdmCallback
         import tqdm
+
+        from complexity.training import TqdmCallback
 
         captured = {}
 

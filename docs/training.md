@@ -1,5 +1,8 @@
 # Training lineage and stage contracts
 
+New native text training defaults to [NVFP4 on NVIDIA Blackwell / RTX 50](nvfp4-training.md).
+CPU/MPS diagnostics require an explicit floating precision.
+
 For current installation, training, resume and evaluation tasks, use
 [workflows](workflows.md). This page records the **separate 200M release
 lineage** and framework stage boundaries. It is not the paused 1B recipe.

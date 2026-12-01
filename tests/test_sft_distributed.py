@@ -102,6 +102,7 @@ def _run_worker(rank, world, store, plan, output, steps, resume, migrate):
         result = run_distributed_sft(
             plan,
             output,
+            precision="fp32",
             device="cpu",
             micro_batch_size=1,
             gradient_checkpointing=True,
@@ -189,7 +190,7 @@ def test_two_rank_resume_restores_model_adamw_scheduler_and_each_rank_rng(artifa
 def test_portable_checkpoint_requires_explicit_migration_and_preserves_plan(artifacts, tmp_path):
     plan = _larger_plan(artifacts)
     portable, distributed = tmp_path / "portable", tmp_path / "migrated"
-    run_sft(plan, portable, device="cpu", micro_batch_size=1, steps=1, gradient_checkpointing=True)
+    run_sft(plan, portable, precision="fp32", device="cpu", micro_batch_size=1, steps=1, gradient_checkpointing=True)
     _spawn_run(
         tmp_path, "migration", plan, distributed, 2, resume=portable / "latest", migrate=True
     )
@@ -199,6 +200,7 @@ def test_portable_checkpoint_requires_explicit_migration_and_preserves_plan(arti
     run_sft(
         plan,
         portable,
+        precision="fp32",
         device="cpu",
         micro_batch_size=1,
         steps=2,
@@ -255,6 +257,7 @@ def _failure_worker(rank, world, store, plan, output, case, resumes, result_dir)
             workflow.run_distributed_sft(
                 plan,
                 output,
+                precision="fp32",
                 device="cpu",
                 micro_batch_size=1,
                 steps=(rank + 1 if case == "controls" else 1),

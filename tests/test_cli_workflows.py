@@ -184,7 +184,7 @@ def test_create_validate_dry_run_and_overwrite_protection(tmp_path: Path, suffix
     assert validated.exit_code == 0, validated.output
     report = json.loads(validated.stdout)
     assert report["model"]["num_hidden_layers"] == 6
-    assert report["training"]["precision"] == "bf16"
+    assert report["training"]["precision"] == "nvfp4"
     assert report["training_started"] is False
     assert RUNNER.invoke(app, ["train", "run", str(config), "--dry-run"]).exit_code == 0
     assert RUNNER.invoke(app, ["train", "run", str(config)]).exit_code == 2

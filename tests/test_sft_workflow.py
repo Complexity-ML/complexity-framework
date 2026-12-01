@@ -208,11 +208,12 @@ def test_cpu_diagnostic_updates_real_model_without_writing_artifacts(artifacts, 
 def test_complete_local_run_and_resume_match_model_optimizer_scheduler_and_rng(artifacts, tmp_path):
     plan = plan_for(artifacts)
     continuous, split = tmp_path / "continuous", tmp_path / "split"
-    full = run_sft(plan, continuous, device="cpu", gradient_checkpointing=True, save_every=1)
-    bounded = run_sft(plan, split, device="cpu", steps=2, gradient_checkpointing=True, save_every=1)
+    full = run_sft(plan, continuous, precision="fp32", device="cpu", gradient_checkpointing=True, save_every=1)
+    bounded = run_sft(plan, split, precision="fp32", device="cpu", steps=2, gradient_checkpointing=True, save_every=1)
     resumed = run_sft(
         plan,
         split,
+        precision="fp32",
         device="cpu",
         resume=split / "step_000002",
         gradient_checkpointing=True,
@@ -271,10 +272,10 @@ def test_recovery_replays_existing_epoch_export_after_checkpoint_write_failure(
 
     monkeypatch.setattr(workflow, "_save_run_checkpoint", fail_after_export)
     with pytest.raises(OSError, match="simulated"):
-        run_sft(plan, output, device="cpu", steps=2, save_every=100)
+        run_sft(plan, output, precision="fp32", device="cpu", steps=2, save_every=100)
     exported_hash = digest(output / "epoch_01" / "model.safetensors")
     monkeypatch.setattr(workflow, "_save_run_checkpoint", save)
-    result = run_sft(plan, output, device="cpu", resume=output / "step_000000", save_every=100)
+    result = run_sft(plan, output, precision="fp32", device="cpu", resume=output / "step_000000", save_every=100)
     assert result["complete"] is True
     assert digest(output / "epoch_01" / "model.safetensors") == exported_hash
 
@@ -282,10 +283,10 @@ def test_recovery_replays_existing_epoch_export_after_checkpoint_write_failure(
 def test_resume_refuses_changed_evaluation_protocol_or_artifacts(artifacts, tmp_path):
     plan = plan_for(artifacts)
     output = tmp_path / "bounded"
-    run_sft(plan, output, device="cpu", steps=1, eval_max_batches=1)
+    run_sft(plan, output, precision="fp32", device="cpu", steps=1, eval_max_batches=1)
     before = digest(output / "run.json")
     with pytest.raises(ValueError, match="identity differ"):
-        run_sft(plan, output, device="cpu", steps=2, resume=output / "latest")
+        run_sft(plan, output, precision="fp32", device="cpu", steps=2, resume=output / "latest")
     assert digest(output / "run.json") == before
     alternate = artifacts[1].parent / "alternate"
     alternate.mkdir()
@@ -295,6 +296,7 @@ def test_resume_refuses_changed_evaluation_protocol_or_artifacts(artifacts, tmp_
         run_sft(
             plan,
             output,
+            precision="fp32",
             device="cpu",
             steps=2,
             resume=output / "latest",
@@ -311,6 +313,7 @@ def test_explicit_complete_horizon_cannot_claim_complete_with_partial_evaluation
         run_sft(
             plan,
             tmp_path / "rejected",
+            precision="fp32",
             device="cpu",
             steps=plan["optimizer_updates"],
             eval_max_batches=1,
@@ -330,12 +333,12 @@ def test_marker_write_failure_keeps_latest_complete_checkpoint(artifacts, tmp_pa
 
     monkeypatch.setattr(Path, "write_text", fail_marker)
     with pytest.raises(OSError, match="marker write"):
-        run_sft(plan, output, device="cpu", steps=1)
+        run_sft(plan, output, precision="fp32", device="cpu", steps=1)
     assert (output / "latest").read_text().strip() == "step_000000"
     assert (output / "step_000000" / "complete.json").is_file()
     assert not (output / "step_000001").exists()
     monkeypatch.setattr(Path, "write_text", write_text)
-    assert run_sft(plan, output, device="cpu", resume=output / "latest")["complete"] is True
+    assert run_sft(plan, output, precision="fp32", device="cpu", resume=output / "latest")["complete"] is True
 
 
 def test_authored_json_configuration_and_canonical_cli(artifacts, tmp_path):
@@ -347,7 +350,7 @@ def test_authored_json_configuration_and_canonical_cli(artifacts, tmp_path):
         "batch_size": 1,
         "world_size": 1,
         "sequence_length": 8,
-        "execution": {"output": "configured_run", "device": "cpu", "save_every": 1},
+        "execution": {"output": "configured_run", "device": "cpu", "save_every": 1, "precision": "fp32"},
     }
     path = tmp_path / "sft.json"
     path.write_text(json.dumps(config))
@@ -386,7 +389,7 @@ def test_unavailable_device_and_invalid_precision_fail_without_device_fallback(
     plan = plan_for(artifacts)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="CUDA is unavailable"):
-        run_sft(plan, tmp_path / "unavailable", device="cuda")
+        run_sft(plan, tmp_path / "unavailable", precision="fp32", device="cuda")
     with pytest.raises(ValueError, match="only on CUDA"):
         run_sft(plan, tmp_path / "invalid_precision", device="cpu", precision="bf16")
     assert not (tmp_path / "unavailable").exists()

@@ -294,6 +294,19 @@ class TRHashEngine(nn.Module):
 
         route_weights = self._route_weights.to(dtype=flat_x.dtype)[:, None].expand_as(routes)
         gate, up, down = self._active_expert_weights()
+        runtime = getattr(self, "_nvfp4_runtime", None)
+        if runtime is not None:
+            output = torch.zeros_like(flat_x)
+            for expert in range(gate.size(0)):
+                token_weight = (routes.eq(expert).to(flat_x.dtype) * route_weights).sum(dim=0)
+                active_x = flat_x * token_weight.ne(0).to(flat_x.dtype).unsqueeze(-1)
+                prefix = f"{self._nvfp4_name}.expert.{expert}"
+                gate_out = runtime.linear(prefix + ".gate", active_x, gate[expert].t(), training=self.training)
+                up_out = runtime.linear(prefix + ".up", active_x, up[expert].t(), training=self.training)
+                intermediate = _silu_mul(gate_out, up_out)
+                routed = runtime.linear(prefix + ".down", intermediate, down[expert].t(), training=self.training)
+                output = output + routed.to(output.dtype) * token_weight.unsqueeze(-1)
+            return output
         return reference_topk_swiglu(
             flat_x,
             routes,
@@ -400,6 +413,12 @@ class TRHashEngine(nn.Module):
         token_ids: torch.Tensor,
         previous_token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(self, "_nvfp4_runtime", None) is not None:
+            self.last_backend = BackendDecision(
+                self.config.backend, TRHashBackend.PYTORCH,
+                ("NVFP4 Transformer Engine projections; CGGR is bypassed",), False, True,
+            )
+            return self._forward_eager(hidden_states, token_ids, TRHashBackend.PYTORCH, previous_token_ids)
         decision = select_backend(
             self.config,
             device_type=hidden_states.device.type,
@@ -418,7 +437,13 @@ class TRHashEngine(nn.Module):
             cggr_available=bool(HAS_TRITON and cggr_grouped_gemm_autograd),
             fused_cuda_available=HAS_FUSED_CUDA,
         )
+        if getattr(self, "_nvfp4_runtime", None) is not None:
+            decision = BackendDecision(
+                self.config.backend, TRHashBackend.PYTORCH,
+                ("NVFP4 Transformer Engine projections; CGGR is bypassed",), False, True,
+            )
         return {
+            "nvfp4_projections": getattr(self, "_nvfp4_runtime", None) is not None,
             "experts": self.config.num_experts,
             "top_k": self.config.top_k,
             "shared_width": self.config.shared_width,
@@ -439,7 +464,7 @@ class TRHashEngine(nn.Module):
             "routing": self.config.routing_strategy.value,
             "routing_context_tokens": 2,
             "phase": self.config.phase.value,
-            "precision": self.config.precision.value,
+            "precision": "nvfp4" if getattr(self, "_nvfp4_runtime", None) is not None else self.config.precision.value,
             "world_size": self.config.world_size,
             "parallelism": ("replicated_ddp" if self.config.world_size > 1 else "single_device"),
             "requested_backend": decision.requested.value,

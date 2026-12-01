@@ -37,7 +37,7 @@ class TrainingConfig:
     wsd_decay_ratio: float = 0.2  # WSD: fraction of post-warmup steps for decay (default: 20%)
 
     # Precision
-    precision: str = "bf16"  # fp32, fp16, bf16
+    precision: str = "nvfp4"  # nvfp4 (NVIDIA), bf16, fp16, fp32
     grad_clip: float = 1.0
 
     # Diagnostic: assert all canary params are updated after first step.
@@ -46,7 +46,7 @@ class TrainingConfig:
     skip_param_update_check: bool = False
 
     # Distributed
-    use_fsdp: bool = True
+    use_fsdp: bool = False
     sharding_mode: str = "full_shard"
 
     # Checkpointing
@@ -91,8 +91,8 @@ class TrainingConfig:
             raise ValueError("min_lr_ratio must be in [0, 1]")
         if not 0.0 <= self.wsd_decay_ratio <= 1.0:
             raise ValueError("wsd_decay_ratio must be in [0, 1]")
-        if self.precision not in {"fp32", "fp16", "bf16"}:
-            raise ValueError("precision must be one of: fp32, fp16, bf16")
+        if self.precision not in {"fp32", "fp16", "bf16", "nvfp4"}:
+            raise ValueError("precision must be one of: nvfp4, bf16, fp16, fp32")
         if self.grad_clip < 0:
             raise ValueError("grad_clip must be non-negative")
         if self.save_steps <= 0:
