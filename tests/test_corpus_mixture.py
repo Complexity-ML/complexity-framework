@@ -746,3 +746,45 @@ def test_replay_rejects_nonfinite_quality_scores(tmp_path):
             row_alignment=1,
             quality_scores=scores,
         )
+
+
+def test_cached_shard_is_reused_across_restarts_without_rehash(tmp_path, monkeypatch) -> None:
+    import hashlib
+
+    from complexity.training import corpus_mixture
+    from complexity.training.corpus_mixture import _HubShardCache
+
+    payload = b"\x01\x00" * 512
+    digest = hashlib.sha256(payload).hexdigest()
+    downloads: list[str] = []
+
+    def download(*, filename, local_dir, **_kwargs):
+        downloads.append(filename)
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return str(path)
+
+    def make_cache():
+        return _HubShardCache(
+            repo_id="owner/repo",
+            cache_dir=tmp_path,
+            revision="main",
+            token=None,
+            max_cache_bytes=10**9,
+            prefetch_shards=0,
+            downloader=download,
+        )
+
+    first = make_cache().get("corpora/a/tokens-00000.bin", expected_sha256=digest)
+    hashes: list[Path] = []
+    real_sha = corpus_mixture._sha256_file
+    monkeypatch.setattr(
+        corpus_mixture, "_sha256_file", lambda path: hashes.append(path) or real_sha(path)
+    )
+    # A restarted run opens the same shard: no download and no 2 GB re-hash.
+    second = make_cache().get("corpora/a/tokens-00000.bin", expected_sha256=digest)
+
+    assert first == second
+    assert downloads == ["corpora/a/tokens-00000.bin"]
+    assert hashes == []

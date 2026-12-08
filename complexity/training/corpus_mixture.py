@@ -431,7 +431,7 @@ class _HubShardCache:
                     expected_bytes=expected_bytes,
                     expected_sha256=expected_sha256,
                 )
-            os.utime(destination, None)
+            os.utime(destination, ns=(time.time_ns(), destination.stat().st_mtime_ns))
         if destination.suffix == ".bin":
             self._evict(exclude={destination})
         return destination
@@ -852,6 +852,24 @@ class PretokenizedCorpusMixtureDataset(IterableDataset):
                 suffix = "" if len(missing) <= 5 else f" (+{len(missing) - 5} more)"
                 raise FileNotFoundError(
                     f"remote token mixture is incomplete; missing {preview}{suffix}"
+                )
+            working_set = sum(
+                (1 + self._hub_cache.prefetch_shards)
+                * max(
+                    int(shard.get("bytes", int(shard["rows"]) * self.seq_len * TOKEN_DTYPE.itemsize))
+                    for shard in self._shards_by_source[name].values()
+                )
+                for name in self._shards_by_source
+                if self._shards_by_source[name]
+            )
+            if is_main_process() and working_set > self._hub_cache.max_cache_bytes:
+                logger.warning(
+                    "Remote token cache limit %.1f GiB is below the %.1f GiB working set "
+                    "(one active plus %d prefetched shard per source): shards will be "
+                    "evicted while in rotation and downloaded again on every restart",
+                    self._hub_cache.max_cache_bytes / 1024**3,
+                    working_set / 1024**3,
+                    self._hub_cache.prefetch_shards,
                 )
             if is_main_process():
                 logger.info(
