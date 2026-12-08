@@ -8,6 +8,7 @@ No NVIDIA libraries are imported until NVFP4 is explicitly prepared on CUDA.
 from __future__ import annotations
 
 import os
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -28,6 +29,18 @@ class NVFP4Coverage:
     compute_capability: tuple[int, int]
     disable_rht: bool
     disable_stochastic_rounding: bool
+    bf16_last_blocks: int = 0
+    bf16_linear_modules: int = 0
+
+
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def _env_flag(name: str) -> bool | None:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return None
+    return value.strip().lower() not in {"0", "false", "off", "no"}
 
 
 class NVFP4Runtime:
@@ -172,9 +185,16 @@ def _nvidia_backend(device):
         if not available:
             raise RuntimeError(f"Transformer Engine cannot execute NVFP4: {reason}")
         # SM12.x (RTX 50) lacks the default fused RHT/stochastic-rounding
-        # training path. NVIDIA's support matrix requires disabling both.
+        # training path, so both stay disabled there by default. They can be
+        # forced on for an experiment (COMPLEXITY_NVFP4_RHT=1 /
+        # COMPLEXITY_NVFP4_SR=1); the forward/backward + accuracy probe then
+        # decides whether this TE build really executes them on this GPU.
         rtx = capability >= (12, 0)
-        recipe = NVFP4BlockScaling(disable_rht=rtx, disable_stochastic_rounding=rtx)
+        force_rht = _env_flag("COMPLEXITY_NVFP4_RHT")
+        force_sr = _env_flag("COMPLEXITY_NVFP4_SR")
+        disable_rht = rtx if force_rht is None else not force_rht
+        disable_sr = rtx if force_sr is None else not force_sr
+        recipe = NVFP4BlockScaling(disable_rht=disable_rht, disable_stochastic_rounding=disable_sr)
     return te, recipe, capability, rtx
 
 
@@ -192,6 +212,22 @@ def _probe_backend(te, recipe, device):
             for tensor in (outputs, inputs.grad, layer.weight.grad):
                 if tensor is None or not torch.isfinite(tensor).all():
                     raise RuntimeError("NVFP4 probe produced missing or nonfinite gradients")
+            # Finite is not enough: a broken kernel can return finite garbage.
+            # FP4 is coarse, so only demand the right direction vs fp32 math.
+            ref_inputs = inputs.detach().clone().requires_grad_()
+            ref_weight = layer.weight.detach().clone().requires_grad_()
+            ref_outputs = ref_inputs @ ref_weight.t()
+            ref_outputs.square().mean().backward()
+            for name, got, want in (
+                ("output", outputs.float(), ref_outputs),
+                ("dgrad", inputs.grad.float(), ref_inputs.grad),
+                ("wgrad", layer.weight.grad.float(), ref_weight.grad),
+            ):
+                cosine = F.cosine_similarity(got.flatten(), want.flatten(), dim=0)
+                if not cosine > 0.9:
+                    raise RuntimeError(
+                        f"NVFP4 probe {name} disagrees with fp32 (cosine={float(cosine):.3f})"
+                    )
     except Exception as exc:
         raise RuntimeError(
             "NVFP4 CUDA forward/backward startup probe failed; check the RTX 50 "
@@ -199,13 +235,21 @@ def _probe_backend(te, recipe, device):
         ) from exc
 
 
-def prepare_nvfp4(model: nn.Module, device: torch.device | str) -> NVFP4Coverage:
+def prepare_nvfp4(
+    model: nn.Module, device: torch.device | str, *, bf16_last_blocks: int = 0
+) -> NVFP4Coverage:
     """Prepare a model before optimizer/DDP construction. Fail before mutation.
 
     Dense projections and all native TR-HASH expert tensors participate. Norms,
     embeddings, attention softmax, loss and optimizer state keep their prescribed
     floating precision. FSDP/compiled wrappers must not already be installed.
+
+    ``bf16_last_blocks`` keeps the projections of the last N ``layers.<i>``
+    blocks in BF16: NVIDIA's NVFP4 recipe reports divergence when every linear
+    layer is FP4 and finds the final blocks the most sensitive.
     """
+    if bf16_last_blocks < 0:
+        raise ValueError("bf16_last_blocks must be non-negative")
     device = torch.device(device)
     if device.type == "cuda" and device.index is None and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
@@ -231,6 +275,26 @@ def prepare_nvfp4(model: nn.Module, device: torch.device | str) -> NVFP4Coverage
     ]
     if not linears and not engines:
         raise ValueError("model has no supported NVFP4 linear or TR-HASH expert projections")
+    kept_bf16 = 0
+    if bf16_last_blocks:
+        indices = {
+            int(match.group(1))
+            for name, _ in model.named_modules()
+            if (match := _LAYER_INDEX.search(name)) is not None
+        }
+        if not indices:
+            raise ValueError("bf16_last_blocks needs a model with layers.<index> blocks")
+        first_bf16 = max(indices) + 1 - bf16_last_blocks
+
+        def in_fp4(name: str) -> bool:
+            match = _LAYER_INDEX.search(name)
+            return match is None or int(match.group(1)) < first_bf16
+
+        kept_bf16 = sum(1 for name, _ in linears if not in_fp4(name))
+        linears = [(name, module) for name, module in linears if in_fp4(name)]
+        engines = [(name, module) for name, module in engines if in_fp4(name)]
+        if not linears and not engines:
+            raise ValueError("bf16_last_blocks leaves no projection in NVFP4")
     _probe_backend(te, recipe, device)
     runtime = NVFP4Runtime(te, recipe, device)
     for name, module in linears:
@@ -241,7 +305,13 @@ def prepare_nvfp4(model: nn.Module, device: torch.device | str) -> NVFP4Coverage
         engine._nvfp4_runtime = runtime
         engine._nvfp4_name = name
     coverage = NVFP4Coverage(
-        len(linears), sum(e.config.num_experts * 3 for _, e in engines), capability, rtx, rtx
+        len(linears),
+        sum(e.config.num_experts * 3 for _, e in engines),
+        capability,
+        bool(getattr(recipe, "disable_rht", rtx)),
+        bool(getattr(recipe, "disable_stochastic_rounding", rtx)),
+        bf16_last_blocks,
+        kept_bf16,
     )
     model._nvfp4_runtime = runtime
     model._nvfp4_coverage = coverage
@@ -288,8 +358,10 @@ def main():
                 "device": str(device),
                 "gpu": torch.cuda.get_device_name(device),
                 "compute_capability": capability,
-                "disable_rht": rtx,
-                "disable_stochastic_rounding": rtx,
+                "disable_rht": bool(getattr(recipe, "disable_rht", rtx)),
+                "disable_stochastic_rounding": bool(
+                    getattr(recipe, "disable_stochastic_rounding", rtx)
+                ),
                 "nvfp4_forward_backward": "passed",
             },
             indent=2,

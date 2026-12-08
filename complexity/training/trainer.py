@@ -158,7 +158,9 @@ class Trainer:
             if self.device.type != "cuda":
                 prepare_nvfp4(model, self.device)  # precise unsupported-device error
             model = model.to(self.device)
-            coverage = prepare_nvfp4(model, self.device)
+            coverage = prepare_nvfp4(
+                model, self.device, bf16_last_blocks=config.nvfp4_bf16_last_blocks
+            )
             logger.info("NVFP4 Transformer Engine: %s", coverage)
 
         # Wrap model with FSDP if enabled

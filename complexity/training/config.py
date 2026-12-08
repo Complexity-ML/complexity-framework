@@ -38,6 +38,7 @@ class TrainingConfig:
 
     # Precision
     precision: str = "nvfp4"  # nvfp4 (NVIDIA), bf16, fp16, fp32
+    nvfp4_bf16_last_blocks: int = 0  # keep the last N blocks' projections in BF16
     grad_clip: float = 1.0
 
     # Diagnostic: assert all canary params are updated after first step.

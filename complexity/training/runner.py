@@ -378,6 +378,13 @@ class TrainRunner:
         p.add_argument("--wandb", type=str, default=None)
         p.add_argument("--precision", type=str, default="nvfp4", choices=["nvfp4", "bf16", "fp16", "fp32"])
         p.add_argument(
+            "--nvfp4-bf16-last-blocks",
+            type=int,
+            default=4,
+            help="Keep the last N transformer blocks in BF16 under --precision nvfp4 "
+            "(NVIDIA's recipe keeps the most FP4-sensitive final blocks in BF16).",
+        )
+        p.add_argument(
             "--gradient-checkpointing",
             action="store_true",
             default=self.default_gradient_checkpointing,
@@ -551,6 +558,7 @@ class TrainRunner:
             warmup_steps=warmup_steps,
             lr_scheduler=args.lr_scheduler,
             precision=args.precision,
+            nvfp4_bf16_last_blocks=args.nvfp4_bf16_last_blocks,
             save_steps=save_steps,
             save_total_limit=args.save_total_limit,
             log_steps=args.log_steps,
