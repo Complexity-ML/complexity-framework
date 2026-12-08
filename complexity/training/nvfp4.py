@@ -61,6 +61,7 @@ class NVFP4Runtime:
         # quantizes each weight once per update and reuses it (is_first_microbatch).
         self.first_microbatch: bool | None = None
         self.cache_weights = os.environ.get("COMPLEXITY_NVFP4_WEIGHT_CACHE", "1") != "0"
+        self.bf16_operands = not getattr(recipe, "disable_rht", True)
 
     def mark_microbatch(self, first: bool | None) -> None:
         self.first_microbatch = first if self.cache_weights else None
@@ -108,6 +109,10 @@ class NVFP4Runtime:
             self._kernels[key] = kernel
         kernel.train(training)
         flat = inputs.reshape(-1, in_features)
+        if self.bf16_operands and flat.dtype != torch.bfloat16:
+            # TE's RHT quantizer only accepts BF16 activations; the GEMM runs
+            # in BF16 -> FP4 under autocast anyway, so the values are unchanged.
+            flat = flat.to(torch.bfloat16)
         count = flat.shape[0]
         if count == 0:
             raise ValueError("NVFP4 does not accept an empty token batch")
@@ -184,17 +189,20 @@ def _nvidia_backend(device):
         available, reason = is_nvfp4_available(return_reason=True)
         if not available:
             raise RuntimeError(f"Transformer Engine cannot execute NVFP4: {reason}")
-        # Stochastic rounding of the gradients is on everywhere by default:
-        # TE 2.21 executes it on SM12.x (RTX 50) and the probe checks it.
-        # RHT stays off on SM12.x: TE 2.21 builds no Hadamard matrix there
-        # ("Columnwise RHT requires an RHT matrix", even with BF16 operands).
-        # COMPLEXITY_NVFP4_SR=0 / COMPLEXITY_NVFP4_RHT=1 override for
-        # experiments; the forward/backward + accuracy probe has the last word.
+        # NVIDIA's full NVFP4 training recipe is on by default everywhere:
+        # random Hadamard transform (RHT) on the wgrad operands and stochastic
+        # rounding of the gradients. COMPLEXITY_NVFP4_RHT=0 / _SR=0 opt out;
+        # the forward/backward + accuracy probe has the last word.
         rtx = capability >= (12, 0)
         force_rht = _env_flag("COMPLEXITY_NVFP4_RHT")
         force_sr = _env_flag("COMPLEXITY_NVFP4_SR")
-        disable_rht = rtx if force_rht is None else not force_rht
+        disable_rht = False if force_rht is None else not force_rht
         disable_sr = False if force_sr is None else not force_sr
+        if rtx and not disable_rht:
+            # TE 2.21's fused RHT+cast kernel is SM100-only; its fallback on
+            # SM12.x asserts "Columnwise RHT requires an RHT matrix". The
+            # unfused path (Hadamard transform, then quantize) runs there.
+            os.environ.setdefault("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", "1")
         recipe = NVFP4BlockScaling(disable_rht=disable_rht, disable_stochastic_rounding=disable_sr)
     return te, recipe, capability, rtx
 
@@ -204,7 +212,9 @@ def _probe_backend(te, recipe, device):
     try:
         with torch.cuda.device(device), torch.random.fork_rng(devices=[device.index]):
             layer = te.Linear(128, 128, bias=False, device=device, params_dtype=torch.float32)
-            inputs = torch.randn(128, 128, device=device, requires_grad=True)
+            # Feed the dtype the runtime feeds: BF16 activations when RHT is on.
+            input_dtype = torch.float32 if getattr(recipe, "disable_rht", True) else torch.bfloat16
+            inputs = torch.randn(128, 128, device=device, dtype=input_dtype, requires_grad=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 with te.autocast(enabled=True, recipe=recipe):
                     outputs = layer(inputs)
@@ -215,7 +225,7 @@ def _probe_backend(te, recipe, device):
                     raise RuntimeError("NVFP4 probe produced missing or nonfinite gradients")
             # Finite is not enough: a broken kernel can return finite garbage.
             # FP4 is coarse, so only demand the right direction vs fp32 math.
-            ref_inputs = inputs.detach().clone().requires_grad_()
+            ref_inputs = inputs.detach().float().clone().requires_grad_()
             ref_weight = layer.weight.detach().clone().requires_grad_()
             ref_outputs = ref_inputs @ ref_weight.t()
             ref_outputs.square().mean().backward()

@@ -1,6 +1,7 @@
 """CPU contract/gradient tests plus a real CUDA NVFP4 training smoke test."""
 
 import copy
+import os
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 
@@ -78,18 +79,24 @@ def test_unsupported_cuda_fails_clearly(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("sr_env", "expected_disable_sr"), [(None, False), ("0", True), ("1", False)]
+    ("rht_env", "sr_env", "expected"),
+    [
+        (None, None, {"disable_rht": False, "disable_stochastic_rounding": False}),
+        ("0", None, {"disable_rht": True, "disable_stochastic_rounding": False}),
+        (None, "0", {"disable_rht": False, "disable_stochastic_rounding": True}),
+    ],
 )
-def test_rtx_recipe_keeps_stochastic_rounding_and_disables_rht(
-    monkeypatch, sr_env, expected_disable_sr
+def test_rtx_recipe_uses_full_nvfp4_recipe_with_unfused_rht(
+    monkeypatch, rht_env, sr_env, expected
 ):
     import sys
 
-    monkeypatch.delenv("COMPLEXITY_NVFP4_RHT", raising=False)
-    if sr_env is None:
-        monkeypatch.delenv("COMPLEXITY_NVFP4_SR", raising=False)
-    else:
-        monkeypatch.setenv("COMPLEXITY_NVFP4_SR", sr_env)
+    monkeypatch.delenv("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", raising=False)
+    for name, value in (("COMPLEXITY_NVFP4_RHT", rht_env), ("COMPLEXITY_NVFP4_SR", sr_env)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -116,7 +123,10 @@ def test_rtx_recipe_keeps_stochastic_rounding_and_disables_rht(
         SimpleNamespace(is_nvfp4_available=lambda **kwargs: (True, "")),
     )
     nvfp4._nvidia_backend(torch.device("cuda:0"))
-    assert captured == {"disable_rht": True, "disable_stochastic_rounding": expected_disable_sr}
+    assert captured == expected
+    # SM12.x has no fused RHT+cast kernel: RHT must take TE's unfused path.
+    fused_off = os.environ.get("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION")
+    assert fused_off == (None if expected["disable_rht"] else "1")
 
 
 def test_padding_preserves_dense_values_gradients_and_master_parameters(instrumented_backend):
