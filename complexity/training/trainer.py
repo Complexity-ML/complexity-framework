@@ -306,6 +306,9 @@ class Trainer:
         """Create optimizer based on config."""
         config = self.config
 
+        if config.zero1 and config.optimizer_type not in ("adamw", "adamw_mup"):
+            raise ValueError("zero1 supports the adamw and adamw_mup optimizers")
+
         if config.optimizer_type == "muon":
             from .muon import MuonWithAdamW, split_params_for_muon
 
@@ -479,12 +482,19 @@ class Trainer:
                         f"wd={config.expert_weight_decay}"
                     )
 
-        return torch.optim.AdamW(
-            param_groups,
-            lr=config.learning_rate,
-            betas=(0.9, 0.95),
-            foreach=False,
-        )
+        adamw_defaults = dict(lr=config.learning_rate, betas=(0.9, 0.95), foreach=False)
+        if config.zero1:
+            if not self.distributed or config.use_fsdp:
+                raise ValueError("zero1 requires multi-process DDP (FSDP already shards state)")
+            from torch.distributed.optim import ZeroRedundancyOptimizer
+
+            groups = [group for group in param_groups if group["params"]]
+            if self.is_main:
+                logger.info("ZeRO-1: AdamW state sharded across %d ranks", self.world_size)
+            return ZeroRedundancyOptimizer(
+                groups, optimizer_class=torch.optim.AdamW, **adamw_defaults
+            )
+        return torch.optim.AdamW(param_groups, **adamw_defaults)
 
     def _default_loss(self, model: nn.Module, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """Score pre-shifted labels, or derive next-token labels from inputs."""

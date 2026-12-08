@@ -248,3 +248,20 @@ def test_local_demo_rejects_distributed_launch_before_writing(tmp_path, monkeypa
     with pytest.raises(ValueError, match="one process"):
         run_training_demo(tmp_path / "distributed")
     assert not (tmp_path / "distributed").exists()
+
+
+@pytest.mark.parametrize(
+    ("optimizer_type", "message"),
+    [("adamw", "zero1 requires multi-process DDP"), ("muon", "zero1 supports the adamw")],
+)
+def test_zero1_rejects_single_process_and_unsupported_optimizers(tmp_path, optimizer_type, message):
+    config = TrainingConfig(
+        use_fsdp=False,
+        precision="fp32",
+        zero1=True,
+        optimizer_type=optimizer_type,
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        log_dir=str(tmp_path / "logs"),
+    )
+    with pytest.raises(ValueError, match=message):
+        Trainer(torch.nn.Linear(2, 2), config, [], device="cpu")

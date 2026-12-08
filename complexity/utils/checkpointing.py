@@ -199,6 +199,17 @@ class _SkipExport(Exception):
     """Internal signal: skip the optional safetensors export."""
 
 
+_ZERO_OPTIMIZER_FILE = "optimizer_zero.pt"
+
+
+def _is_zero_optimizer(optimizer) -> bool:
+    try:
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+    except ImportError:  # pragma: no cover - torch without distributed
+        return False
+    return isinstance(optimizer, ZeroRedundancyOptimizer)
+
+
 def _is_dtensor(obj) -> bool:
     """Check if an object is a DTensor (without importing DTensor directly)."""
     return type(obj).__name__ == "DTensor"
@@ -573,6 +584,7 @@ class CheckpointManager:
         return (
             dist.is_initialized()
             and self.resume_contract is None
+            and not _is_zero_optimizer(self.optimizer)
             and not self.is_fsdp
             and not any(_is_dtensor(p) for p in self.model.parameters())
         )
@@ -586,7 +598,10 @@ class CheckpointManager:
         model.safetensors is written only when ``export_weights`` is set: the
         weights already live in checkpoint.pt.
         """
-        write_optimizer = not self._replicated_optimizer() or self.is_main
+        zero = _is_zero_optimizer(self.optimizer)
+        if zero and self.resume_contract is not None:
+            raise ValueError("Transactional resume does not support ZeRO-1 optimizer state")
+        write_optimizer = not zero and (not self._replicated_optimizer() or self.is_main)
         # Validate runtime metadata before entering tensor collectives/writes.
         # Plain replicated saves retain their existing rank-zero-only scope.
         collective = self.resume_contract is not None or any(
@@ -694,6 +709,14 @@ class CheckpointManager:
                 opt_sd = self.optimizer.state_dict()
                 opt_sd_local = _detensor_state_dict(opt_sd)
                 _atomic_torch_save(opt_sd_local, checkpoint_path / f"optimizer_rank{rank}.pt")
+
+        if zero:
+            # Collective: every rank sends its shard; rank 0 writes the full state.
+            self.optimizer.consolidate_state_dict(to=0)
+            if self.is_main:
+                _atomic_torch_save(
+                    self.optimizer.state_dict(), checkpoint_path / _ZERO_OPTIMIZER_FILE
+                )
 
     def load(
         self,
@@ -861,7 +884,19 @@ class CheckpointManager:
             self.scheduler.load_state_dict(state_dict["scheduler"])
 
         # Optimizer state
-        if load_optimizer and self.optimizer is not None:
+        if load_optimizer and self.optimizer is not None and _is_zero_optimizer(self.optimizer):
+            zero_file = checkpoint_path / _ZERO_OPTIMIZER_FILE
+            if zero_file.exists():
+                # Every rank reads the consolidated state and keeps its own shard.
+                self.optimizer.load_state_dict(
+                    torch.load(zero_file, map_location="cpu", weights_only=False)
+                )
+                logger.info(f"Loaded ZeRO-1 optimizer state from {zero_file.name}")
+            else:
+                logger.warning(
+                    f"No {_ZERO_OPTIMIZER_FILE} in {checkpoint_path}: ZeRO-1 moments restart from zero"
+                )
+        elif load_optimizer and self.optimizer is not None:
             rank = dist.get_rank() if dist.is_initialized() else 0
             rank_opt_file = checkpoint_path / f"optimizer_rank{rank}.pt"
             if not rank_opt_file.exists() and self._replicated_optimizer():

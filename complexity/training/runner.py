@@ -370,6 +370,11 @@ class TrainRunner:
             default=self.default_distributed_mode,
             help="FSDP shards the model; DDP replicates it and is faster for small models.",
         )
+        p.add_argument(
+            "--zero1",
+            action="store_true",
+            help="DDP only: shard AdamW state across ranks (ZeRO-1); same update, less memory.",
+        )
         p.add_argument("--wandb", type=str, default=None)
         p.add_argument("--precision", type=str, default="nvfp4", choices=["nvfp4", "bf16", "fp16", "fp32"])
         p.add_argument(
@@ -553,6 +558,7 @@ class TrainRunner:
             resume_from=args.resume,
             init_checkpoint=args.init_checkpoint,
             use_fsdp=args.distributed_mode == "fsdp",
+            zero1=args.zero1,
             sharding_mode="full_shard",
             num_workers=args.num_workers,
         )

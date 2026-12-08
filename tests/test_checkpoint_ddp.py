@@ -195,3 +195,63 @@ def test_weights_only_falls_back_to_native_checkpoint(tmp_path):
         model.weight.zero_()
     manager.load_weights_only(str(path))
     assert all(torch.equal(v, expected[k]) for k, v in model.state_dict().items())
+
+
+def _zero1_worker(rank, root, rendezvous):
+    import datetime
+
+    import torch.distributed as dist
+    from torch.distributed.optim import ZeroRedundancyOptimizer
+    from torch.nn.parallel import DistributedDataParallel
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=40),
+    )
+    try:
+        torch.manual_seed(0)
+        model = DistributedDataParallel(
+            torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2))
+        )
+        optimizer = ZeroRedundancyOptimizer(
+            model.parameters(), optimizer_class=torch.optim.AdamW, lr=0.01
+        )
+        manager = CheckpointManager(root, model, optimizer)
+
+        def step(seed):
+            torch.manual_seed(seed + rank)
+            model(torch.randn(4, 3)).square().mean().backward()
+            optimizer.step()
+            optimizer.zero_grad()
+
+        step(1)
+        path = Path(manager.save(1, TrainingState(step=1)))
+        dist.barrier()
+        files = {p.name for p in path.iterdir()}
+        assert "optimizer_zero.pt" in files
+        assert not any(name.startswith("optimizer_rank") for name in files)
+        saved_weights = copy.deepcopy(model.state_dict())
+        step(2)
+        expected = copy.deepcopy(model.state_dict())
+        # Diverge, then restore weights + sharded moments and replay the same update.
+        step(3)
+        manager.load(path)
+        assert all(torch.equal(v, saved_weights[k]) for k, v in model.state_dict().items())
+        step(2)
+        assert all(torch.equal(v, expected[k]) for k, v in model.state_dict().items())
+    finally:
+        dist.destroy_process_group()
+
+
+def test_zero1_checkpoint_consolidates_once_and_resumes_exactly(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(
+        _zero1_worker,
+        args=(str(tmp_path / "ckpt"), str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )

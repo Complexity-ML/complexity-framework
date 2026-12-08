@@ -48,6 +48,8 @@ class TrainingConfig:
     # Distributed
     use_fsdp: bool = False
     sharding_mode: str = "full_shard"
+    # ZeRO-1: under DDP, shard AdamW state across ranks (exact same update).
+    zero1: bool = False
 
     # Checkpointing
     checkpoint_dir: str = "checkpoints"
