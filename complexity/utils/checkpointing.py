@@ -191,6 +191,14 @@ def _atomic_torch_save(obj, path: Path) -> None:
     os.replace(tmp_path, path)
 
 
+# Tags whose checkpoints also carry an HF-style model.safetensors export.
+_WEIGHT_EXPORT_TAGS = frozenset({"final", "interrupted", "best"})
+
+
+class _SkipExport(Exception):
+    """Internal signal: skip the optional safetensors export."""
+
+
 def _is_dtensor(obj) -> bool:
     """Check if an object is a DTensor (without importing DTensor directly)."""
     return type(obj).__name__ == "DTensor"
@@ -408,7 +416,7 @@ class CheckpointManager:
         if self.is_fsdp:
             self._save_fsdp(checkpoint_path)
         else:
-            self._save_regular(checkpoint_path)
+            self._save_regular(checkpoint_path, export_weights=tag in _WEIGHT_EXPORT_TAGS)
 
         # Save training state (only on main process)
         if self.is_main and training_state is not None:
@@ -556,12 +564,29 @@ class CheckpointManager:
             if self.is_main:
                 _write_controls(controls, checkpoint_path)
 
-    def _save_regular(self, checkpoint_path: Path):
+    def _replicated_optimizer(self) -> bool:
+        """Plain DDP keeps identical optimizer state on every rank.
+
+        Transactional resume keeps its per-rank contract; sharded (FSDP or
+        DTensor) state is never replicated.
+        """
+        return (
+            dist.is_initialized()
+            and self.resume_contract is None
+            and not self.is_fsdp
+            and not any(_is_dtensor(p) for p in self.model.parameters())
+        )
+
+    def _save_regular(self, checkpoint_path: Path, export_weights: bool = True):
         """Save checkpoint using torch.distributed.checkpoint.state_dict API.
 
         Uses get_model_state_dict (full, all-gather on all ranks) and
         get_optimizer_state_dict (per-rank shards) for correct FSDP v2 handling.
+        Under plain DDP only rank 0 writes the (replicated) optimizer state, and
+        model.safetensors is written only when ``export_weights`` is set: the
+        weights already live in checkpoint.pt.
         """
+        write_optimizer = not self._replicated_optimizer() or self.is_main
         # Validate runtime metadata before entering tensor collectives/writes.
         # Plain replicated saves retain their existing rank-zero-only scope.
         collective = self.resume_contract is not None or any(
@@ -597,6 +622,8 @@ class CheckpointManager:
 
                 # Also save as safetensors (HF-compatible, full weights)
                 try:
+                    if not export_weights:
+                        raise _SkipExport
                     from safetensors.torch import save_file
 
                     # Convert DTensors to plain tensors for safetensors
@@ -611,7 +638,7 @@ class CheckpointManager:
                     logger.debug(f"safetensors save skipped: {e}")
 
             # Optimizer: ensure all params have state initialized before saving
-            if self.optimizer is not None:
+            if self.optimizer is not None and write_optimizer:
                 for group in self.optimizer.param_groups:
                     for p in group["params"]:
                         if p not in self.optimizer.state:
@@ -643,6 +670,8 @@ class CheckpointManager:
 
                 # Also save as safetensors for HF-compatible loading
                 try:
+                    if not export_weights:
+                        raise _SkipExport
                     from safetensors.torch import save_file
 
                     raw_sd = self.model.state_dict()
@@ -661,7 +690,7 @@ class CheckpointManager:
                 except Exception as ex:
                     logger.debug(f"safetensors save skipped: {ex}")
 
-            if self.optimizer is not None:
+            if self.optimizer is not None and write_optimizer:
                 opt_sd = self.optimizer.state_dict()
                 opt_sd_local = _detensor_state_dict(opt_sd)
                 _atomic_torch_save(opt_sd_local, checkpoint_path / f"optimizer_rank{rank}.pt")
@@ -835,6 +864,8 @@ class CheckpointManager:
         if load_optimizer and self.optimizer is not None:
             rank = dist.get_rank() if dist.is_initialized() else 0
             rank_opt_file = checkpoint_path / f"optimizer_rank{rank}.pt"
+            if not rank_opt_file.exists() and self._replicated_optimizer():
+                rank_opt_file = checkpoint_path / "optimizer_rank0.pt"
             if rank_opt_file.exists():
                 try:
                     from torch.distributed.checkpoint.state_dict import (
@@ -874,7 +905,10 @@ class CheckpointManager:
 
         path = Path(checkpoint_path)
         safetensors_path = path / "model.safetensors"
-        if not safetensors_path.exists():
+        # Rotated step checkpoints skip the safetensors duplicate; their
+        # checkpoint.pt carries the same full weights.
+        native_path = path / "checkpoint.pt"
+        if not safetensors_path.exists() and not native_path.exists():
             raise FileNotFoundError(
                 f"--init-checkpoint expects an HF-style export: {safetensors_path} not found"
             )
@@ -889,7 +923,10 @@ class CheckpointManager:
                 "model_config": json.loads((path / "config.json").read_text(encoding="utf-8")),
             }
         restore_controls = _prepare_control_restore(self.model, metadata)
-        state_dict = load_file(str(safetensors_path))
+        if safetensors_path.exists():
+            state_dict = load_file(str(safetensors_path))
+        else:
+            state_dict = torch.load(native_path, map_location="cpu", weights_only=False)["model"]
         if restore_controls is not None:
             _validate_saved_routes(self.model, state_dict)
         try:

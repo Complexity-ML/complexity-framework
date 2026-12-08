@@ -126,3 +126,72 @@ def test_two_process_ddp_resume(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _replicated_ddp_worker(rank, root, rendezvous):
+    import datetime
+
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=40),
+    )
+    try:
+        torch.manual_seed(0)
+        model = DistributedDataParallel(torch.nn.Linear(3, 2))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        manager = CheckpointManager(root, model, optimizer)
+        torch.manual_seed(1)
+        x = torch.randn(4, 3)
+        model(x).square().mean().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        saved = copy.deepcopy(optimizer.state_dict())
+        path = Path(manager.save(1, TrainingState(step=1)))
+        dist.barrier()
+        files = {p.name for p in path.iterdir()}
+        # Replicated DDP optimizer state is written once; step checkpoints skip
+        # the safetensors duplicate of checkpoint.pt.
+        assert "optimizer_rank0.pt" in files and "optimizer_rank1.pt" not in files
+        assert "model.safetensors" not in files
+        for state in optimizer.state.values():
+            for value in state.values():
+                value.zero_() if torch.is_tensor(value) else None
+        manager.load(path)
+        for key, value in saved["state"].items():
+            for name, tensor in value.items():
+                assert torch.equal(optimizer.state_dict()["state"][key][name], tensor)
+        dist.barrier()
+        final = Path(manager.save(2, TrainingState(step=2), tag="final"))
+        dist.barrier()
+        assert (final / "model.safetensors").is_file()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_replicated_ddp_writes_optimizer_once_and_reloads_on_every_rank(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(
+        _replicated_ddp_worker,
+        args=(str(tmp_path / "ckpt"), str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_weights_only_falls_back_to_native_checkpoint(tmp_path):
+    model = torch.nn.Linear(3, 2)
+    manager = CheckpointManager(str(tmp_path), model, torch.optim.AdamW(model.parameters()))
+    path = Path(manager.save(1, TrainingState(step=1)))
+    assert not (path / "model.safetensors").exists()
+    expected = copy.deepcopy(model.state_dict())
+    with torch.no_grad():
+        model.weight.zero_()
+    manager.load_weights_only(str(path))
+    assert all(torch.equal(v, expected[k]) for k, v in model.state_dict().items())

@@ -331,6 +331,12 @@ class TrainRunner:
         )
         p.add_argument("--save-steps", type=int, default=self.default_save_steps)
         p.add_argument(
+            "--save-total-limit",
+            type=int,
+            default=3,
+            help="Rotated checkpoints kept on disk (each holds full weights plus optimizer state).",
+        )
+        p.add_argument(
             "--token-packs",
             type=int,
             default=1,
@@ -481,6 +487,8 @@ class TrainRunner:
         # Steps + warmup
         if args.token_packs < 1:
             raise ValueError("--token-packs must be positive")
+        if args.save_total_limit < 1:
+            raise ValueError("--save-total-limit must be positive")
         tokens_per_step = args.batch_size * world_size * args.gradient_accumulation * args.seq_len
         if args.max_steps is not None:
             max_steps = args.max_steps
@@ -539,6 +547,7 @@ class TrainRunner:
             lr_scheduler=args.lr_scheduler,
             precision=args.precision,
             save_steps=save_steps,
+            save_total_limit=args.save_total_limit,
             log_steps=args.log_steps,
             checkpoint_dir=args.checkpoint_dir,
             resume_from=args.resume,
