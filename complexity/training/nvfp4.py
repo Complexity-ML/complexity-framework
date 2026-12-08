@@ -7,6 +7,7 @@ No NVIDIA libraries are imported until NVFP4 is explicitly prepared on CUDA.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -42,6 +43,14 @@ class NVFP4Runtime:
         self.recipe = recipe
         self.device = device
         self._kernels: dict[tuple, nn.Module] = {}
+        # None: quantize weights on every call (safe default for any caller).
+        # True/False: first / later micro-batch of one optimizer update; TE then
+        # quantizes each weight once per update and reuses it (is_first_microbatch).
+        self.first_microbatch: bool | None = None
+        self.cache_weights = os.environ.get("COMPLEXITY_NVFP4_WEIGHT_CACHE", "1") != "0"
+
+    def mark_microbatch(self, first: bool | None) -> None:
+        self.first_microbatch = first if self.cache_weights else None
 
     @contextmanager
     def autocast(self):
@@ -90,12 +99,25 @@ class NVFP4Runtime:
         if count == 0:
             raise ValueError("NVFP4 does not accept an empty token batch")
         padded_count = (count + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
-        flat = F.pad(flat, (0, padded_in - in_features, 0, padded_count - count))
-        kernel.weight = F.pad(weight, (0, padded_in - in_features, 0, padded_out - out_features))
-        kernel.bias = None if bias is None else F.pad(bias, (0, padded_out - out_features))
+        if padded_count != count or padded_in != in_features:
+            flat = F.pad(flat, (0, padded_in - in_features, 0, padded_count - count))
+        if padded_in != in_features or padded_out != out_features:
+            weight = F.pad(weight, (0, padded_in - in_features, 0, padded_out - out_features))
+        elif not weight.is_contiguous():
+            weight = weight.contiguous()
+        kernel.weight = weight
+        if bias is not None and padded_out != out_features:
+            bias = F.pad(bias, (0, padded_out - out_features))
+        kernel.bias = bias
+        # Weights only change at optimizer steps: within one update TE may reuse
+        # the quantized copy made on the first micro-batch. Never cache outside
+        # training or when the caller did not declare micro-batch boundaries.
+        first = self.first_microbatch if training else None
         try:
             with self.autocast():
-                output = kernel(flat, is_first_microbatch=None)
+                output = kernel(flat, is_first_microbatch=first)
+            if padded_count == count and padded_out == out_features:
+                return output.reshape(*inputs.shape[:-1], out_features)
             return output[:count, :out_features].reshape(*inputs.shape[:-1], out_features)
         finally:
             # Autograd owns tensors saved for backward. Do not retain a finished
@@ -224,6 +246,18 @@ def prepare_nvfp4(model: nn.Module, device: torch.device | str) -> NVFP4Coverage
     model._nvfp4_runtime = runtime
     model._nvfp4_coverage = coverage
     return coverage
+
+
+def nvfp4_mark_microbatch(model, first: bool | None) -> None:
+    """Declare micro-batch boundaries so TE quantizes weights once per update.
+
+    Call with True before the first micro-batch of an update, False for the
+    following ones, and None after the optimizer step. No-op without NVFP4.
+    """
+    base = model.module if hasattr(model, "module") else model
+    runtime = getattr(base, "_nvfp4_runtime", None)
+    if runtime is not None:
+        runtime.mark_microbatch(first)
 
 
 def nvfp4_autocast(model):

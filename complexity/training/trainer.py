@@ -576,6 +576,10 @@ class Trainer:
                         step_start = time.time()
                         update_loss = None
 
+                    if self.config.precision == "nvfp4":
+                        from .nvfp4 import nvfp4_mark_microbatch
+
+                        nvfp4_mark_microbatch(self.model, microbatch_count == 1)
                     with self._gradient_sync_context(should_sync=should_sync):
                         loss = self._training_step(batch)
                     detached_loss = loss.detach()
@@ -593,6 +597,11 @@ class Trainer:
                                     param.grad.mul_(factor)
                         self._update_expert_token_counts(batch)
                         self._optimizer_step()
+                        if self.config.precision == "nvfp4":
+                            from .nvfp4 import nvfp4_mark_microbatch
+
+                            # Weights changed: nothing may reuse the cached quantization.
+                            nvfp4_mark_microbatch(self.model, None)
                         self.global_step += 1
 
                         step_time = time.time() - step_start

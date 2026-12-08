@@ -296,17 +296,7 @@ class TRHashEngine(nn.Module):
         gate, up, down = self._active_expert_weights()
         runtime = getattr(self, "_nvfp4_runtime", None)
         if runtime is not None:
-            output = torch.zeros_like(flat_x)
-            for expert in range(gate.size(0)):
-                token_weight = (routes.eq(expert).to(flat_x.dtype) * route_weights).sum(dim=0)
-                active_x = flat_x * token_weight.ne(0).to(flat_x.dtype).unsqueeze(-1)
-                prefix = f"{self._nvfp4_name}.expert.{expert}"
-                gate_out = runtime.linear(prefix + ".gate", active_x, gate[expert].t(), training=self.training)
-                up_out = runtime.linear(prefix + ".up", active_x, up[expert].t(), training=self.training)
-                intermediate = _silu_mul(gate_out, up_out)
-                routed = runtime.linear(prefix + ".down", intermediate, down[expert].t(), training=self.training)
-                output = output + routed.to(output.dtype) * token_weight.unsqueeze(-1)
-            return output
+            return self._nvfp4_routed(runtime, flat_x, routes, route_weights, gate, up, down)
         return reference_topk_swiglu(
             flat_x,
             routes,
@@ -315,6 +305,49 @@ class TRHashEngine(nn.Module):
             down,
             route_weights,
         )
+
+    def _nvfp4_routed(self, runtime, flat_x, routes, route_weights, gate, up, down):
+        """Gathered NVFP4 expert branch: each expert only sees its routed tokens.
+
+        Mathematically identical to the masked reference (unrouted tokens had a
+        zero combined weight), but the expert GEMMs run on ~top_k/num_experts of
+        the batch instead of all of it. Expert projections whose dimensions are
+        not multiples of 128 skip Transformer Engine: NVFP4 would pad them to
+        128 and spend more time padding/quantizing than multiplying.
+        """
+
+        num_experts = gate.size(0)
+        expert_ids = torch.arange(num_experts, device=routes.device).view(-1, 1, 1)
+        # [experts, tokens] combined route weight (a token may hit an expert twice).
+        token_weights = (
+            routes.unsqueeze(0).eq(expert_ids).to(flat_x.dtype) * route_weights.unsqueeze(0)
+        ).sum(dim=1)
+        active = token_weights.ne(0)
+        counts = active.sum(dim=1).tolist()  # one host sync per layer
+        token_index = active.nonzero(as_tuple=True)[1]  # expert-major, ascending tokens
+        hidden, width = gate.size(1), gate.size(2)
+        use_te = hidden % 128 == 0 and width % 128 == 0
+
+        def project(name, inputs, weight):
+            # weight is [in, out]; TE expects the Linear layout [out, in].
+            if use_te:
+                return runtime.linear(name, inputs, weight.t(), training=self.training)
+            return inputs @ weight.to(inputs.dtype)
+
+        output = torch.zeros_like(flat_x)
+        for expert, index in enumerate(token_index.split(counts)):
+            if index.numel() == 0:
+                continue
+            expert_x = flat_x.index_select(0, index)
+            prefix = f"{self._nvfp4_name}.expert.{expert}"
+            intermediate = _silu_mul(
+                project(prefix + ".gate", expert_x, gate[expert]),
+                project(prefix + ".up", expert_x, up[expert]),
+            )
+            routed = project(prefix + ".down", intermediate, down[expert])
+            weight = token_weights[expert].index_select(0, index).unsqueeze(-1)
+            output = output.index_add(0, index, routed.to(output.dtype) * weight)
+        return output
 
     def _cggr_routed(
         self,
