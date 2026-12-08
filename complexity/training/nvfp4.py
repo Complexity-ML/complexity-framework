@@ -184,16 +184,17 @@ def _nvidia_backend(device):
         available, reason = is_nvfp4_available(return_reason=True)
         if not available:
             raise RuntimeError(f"Transformer Engine cannot execute NVFP4: {reason}")
-        # SM12.x (RTX 50) lacks the default fused RHT/stochastic-rounding
-        # training path, so both stay disabled there by default. They can be
-        # forced on for an experiment (COMPLEXITY_NVFP4_RHT=1 /
-        # COMPLEXITY_NVFP4_SR=1); the forward/backward + accuracy probe then
-        # decides whether this TE build really executes them on this GPU.
+        # Stochastic rounding of the gradients is on everywhere by default:
+        # TE 2.21 executes it on SM12.x (RTX 50) and the probe checks it.
+        # RHT stays off on SM12.x: TE 2.21 builds no Hadamard matrix there
+        # ("Columnwise RHT requires an RHT matrix", even with BF16 operands).
+        # COMPLEXITY_NVFP4_SR=0 / COMPLEXITY_NVFP4_RHT=1 override for
+        # experiments; the forward/backward + accuracy probe has the last word.
         rtx = capability >= (12, 0)
         force_rht = _env_flag("COMPLEXITY_NVFP4_RHT")
         force_sr = _env_flag("COMPLEXITY_NVFP4_SR")
         disable_rht = rtx if force_rht is None else not force_rht
-        disable_sr = rtx if force_sr is None else not force_sr
+        disable_sr = False if force_sr is None else not force_sr
         recipe = NVFP4BlockScaling(disable_rht=disable_rht, disable_stochastic_rounding=disable_sr)
     return te, recipe, capability, rtx
 

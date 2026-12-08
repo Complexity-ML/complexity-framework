@@ -77,8 +77,19 @@ def test_unsupported_cuda_fails_clearly(monkeypatch):
         nvfp4.prepare_nvfp4(torch.nn.Sequential(torch.nn.Linear(3, 5)), "cuda:0")
 
 
-def test_rtx_recipe_disables_unsupported_training_features(monkeypatch):
+@pytest.mark.parametrize(
+    ("sr_env", "expected_disable_sr"), [(None, False), ("0", True), ("1", False)]
+)
+def test_rtx_recipe_keeps_stochastic_rounding_and_disables_rht(
+    monkeypatch, sr_env, expected_disable_sr
+):
     import sys
+
+    monkeypatch.delenv("COMPLEXITY_NVFP4_RHT", raising=False)
+    if sr_env is None:
+        monkeypatch.delenv("COMPLEXITY_NVFP4_SR", raising=False)
+    else:
+        monkeypatch.setenv("COMPLEXITY_NVFP4_SR", sr_env)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -105,7 +116,7 @@ def test_rtx_recipe_disables_unsupported_training_features(monkeypatch):
         SimpleNamespace(is_nvfp4_available=lambda **kwargs: (True, "")),
     )
     nvfp4._nvidia_backend(torch.device("cuda:0"))
-    assert captured == {"disable_rht": True, "disable_stochastic_rounding": True}
+    assert captured == {"disable_rht": True, "disable_stochastic_rounding": expected_disable_sr}
 
 
 def test_padding_preserves_dense_values_gradients_and_master_parameters(instrumented_backend):
