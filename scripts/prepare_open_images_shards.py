@@ -115,9 +115,12 @@ def complete_image_size(path: Path) -> tuple[int, int] | None:
     try:
         with path.open("rb") as handle:
             handle.seek(-2, os.SEEK_END)
-            if handle.read(2) != b"\xff\xd9":
-                return None
+            complete = handle.read(2) == b"\xff\xd9"
         with Image.open(path) as image:
+            if not complete:
+                # Some originals carry padding after the EOI marker: only a
+                # full decode tells them apart from a truncated download.
+                image.load()
             return image.size
     except (OSError, ValueError):
         return None
