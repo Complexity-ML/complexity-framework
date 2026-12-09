@@ -173,9 +173,6 @@ class CocoDetectionDataset(Dataset):
         )
         coco: Dict[str, Any] = json.loads(self.annotations_path.read_text())
 
-        self.images: Dict[int, Dict[str, Any]] = {item["id"]: item for item in coco["images"]}
-        self.image_ids: List[int] = list(self.images.keys())
-
         category_ids = sorted(
             {int(category["id"]) for category in coco.get("categories", [])}
             or {int(annotation["category_id"]) for annotation in coco["annotations"]}
@@ -185,12 +182,89 @@ class CocoDetectionDataset(Dataset):
         }
         self.class_to_category = tuple(category_ids)
         self.num_classes = len(category_ids)
+        self._build_compact_storage(coco)
+        # Drop the parsed JSON so no Python dict per image/annotation survives:
+        # forked DataLoader workers would otherwise copy them on refcount writes.
+        del coco
 
-        self.annotations_by_image: Dict[int, List[Dict[str, Any]]] = {
-            image_id: [] for image_id in self.image_ids
-        }
-        for annotation in coco["annotations"]:
-            self.annotations_by_image[annotation["image_id"]].append(annotation)
+    def _build_compact_storage(self, coco: Dict[str, Any]) -> None:
+        image_records = coco["images"]
+        annotations = coco["annotations"]
+        num_images = len(image_records)
+        num_boxes = len(annotations)
+
+        self.image_ids = np.fromiter(
+            (int(item["id"]) for item in image_records), dtype=np.int64, count=num_images
+        )
+        self.file_names = np.array([str(item["file_name"]) for item in image_records])
+        if num_images == 0:
+            self.file_names = self.file_names.astype(np.str_)
+        # Optional COCO width/height (0 when absent), used for cheap statistics.
+        self.image_widths = np.fromiter(
+            (int(item.get("width") or 0) for item in image_records),
+            dtype=np.int64,
+            count=num_images,
+        )
+        self.image_heights = np.fromiter(
+            (int(item.get("height") or 0) for item in image_records),
+            dtype=np.int64,
+            count=num_images,
+        )
+
+        position_by_id = {int(image_id): position for position, image_id in enumerate(self.image_ids)}
+        annotation_positions = np.fromiter(
+            (position_by_id[int(annotation["image_id"])] for annotation in annotations),
+            dtype=np.int64,
+            count=num_boxes,
+        )
+        del position_by_id
+        boxes = np.fromiter(
+            (float(value) for annotation in annotations for value in annotation["bbox"][:4]),
+            dtype=np.float32,
+            count=num_boxes * 4,
+        ).reshape(num_boxes, 4)
+        category_to_class = self.category_to_class
+        box_classes = np.fromiter(
+            (category_to_class[int(annotation["category_id"])] for annotation in annotations),
+            dtype=np.int32,
+            count=num_boxes,
+        )
+
+        # CSR layout: boxes of image i are boxes[box_offsets[i]:box_offsets[i + 1]],
+        # in the original annotation order (stable sort).
+        order = np.argsort(annotation_positions, kind="stable")
+        self.boxes = np.ascontiguousarray(boxes[order])
+        self.box_classes = np.ascontiguousarray(box_classes[order])
+        counts = np.bincount(annotation_positions, minlength=num_images)
+        self.box_offsets = np.zeros(num_images + 1, dtype=np.int64)
+        np.cumsum(counts, out=self.box_offsets[1:])
+
+    def image_id(self, index: int) -> int:
+        return int(self.image_ids[index])
+
+    def file_name(self, index: int) -> str:
+        return str(self.file_names[index])
+
+    def image_boxes(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(boxes [K,4] COCO xywh pixels, classes [K])`` for one image."""
+        start, end = int(self.box_offsets[index]), int(self.box_offsets[index + 1])
+        return self.boxes[start:end], self.box_classes[start:end]
+
+    def statistics_targets(self, index: int) -> torch.Tensor:
+        """Size/class targets ``[0, 0, w, h, class]`` without decoding the image when possible."""
+        boxes, classes = self.image_boxes(index)
+        width = int(self.image_widths[index])
+        height = int(self.image_heights[index])
+        if width <= 0 or height <= 0:
+            with Image.open(self.images_dir / self.file_name(index)) as image:
+                width, height = image.size
+        if len(boxes) == 0:
+            return torch.empty(0, 5)
+        values = np.zeros((len(boxes), 5), dtype=np.float64)
+        values[:, 2] = boxes[:, 2].astype(np.float64) / width
+        values[:, 3] = boxes[:, 3].astype(np.float64) / height
+        values[:, 4] = classes
+        return torch.from_numpy(values.astype(np.float32))
 
     def __len__(self) -> int:
         return len(self.image_ids)
@@ -199,23 +273,20 @@ class CocoDetectionDataset(Dataset):
         self.augmenter.set_epoch(epoch)
 
     def _load_raw(self, index: int) -> tuple[Image.Image, torch.Tensor]:
-        image_id = self.image_ids[index]
-        meta = self.images[image_id]
-        image = load_rgb_image(self.images_dir / meta["file_name"], self.image_backend)
+        image = load_rgb_image(self.images_dir / self.file_name(index), self.image_backend)
         original_w, original_h = image.size
 
-        boxes: List[List[float]] = []
-        for annotation in self.annotations_by_image[image_id]:
-            x, y, w, h = annotation["bbox"]
-            cx = (x + w / 2) / original_w
-            cy = (y + h / 2) / original_h
-            nw = w / original_w
-            nh = h / original_h
-            class_id = self.category_to_class[annotation["category_id"]]
-            boxes.append([cx, cy, nw, nh, float(class_id)])
-
-        targets = torch.tensor(boxes, dtype=torch.float32) if boxes else torch.empty(0, 5)
-        return image, targets
+        boxes, classes = self.image_boxes(index)
+        if len(boxes) == 0:
+            return image, torch.empty(0, 5)
+        xywh = boxes.astype(np.float64)
+        targets = np.empty((len(boxes), 5), dtype=np.float64)
+        targets[:, 0] = (xywh[:, 0] + xywh[:, 2] / 2) / original_w
+        targets[:, 1] = (xywh[:, 1] + xywh[:, 3] / 2) / original_h
+        targets[:, 2] = xywh[:, 2] / original_w
+        targets[:, 3] = xywh[:, 3] / original_h
+        targets[:, 4] = classes
+        return image, torch.from_numpy(targets.astype(np.float32))
 
     def __getitem__(self, index: int) -> tuple[Any, ...]:
         if self.return_metadata:
@@ -226,7 +297,7 @@ class CocoDetectionDataset(Dataset):
             resized_height = max(1, round(original_height * scale))
             image, targets = letterbox(image, targets, self.image_size)
             metadata = {
-                "image_id": self.image_ids[index],
+                "image_id": self.image_id(index),
                 "original_width": original_width,
                 "original_height": original_height,
                 "image_size": self.image_size,

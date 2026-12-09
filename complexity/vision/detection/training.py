@@ -625,7 +625,9 @@ def resize_detector_inputs(
 def _statistics_targets(dataset, index: int) -> torch.Tensor:
     if isinstance(dataset, Subset):
         return _statistics_targets(dataset.dataset, int(dataset.indices[index]))
-    if isinstance(dataset, (CocoDetectionDataset, CocoVideoDetectionDataset)):
+    if isinstance(dataset, CocoDetectionDataset):
+        return dataset.statistics_targets(index)
+    if isinstance(dataset, CocoVideoDetectionDataset):
         image_id = dataset.image_ids[index]
         meta = dataset.images[image_id]
         width = meta.get("width")
