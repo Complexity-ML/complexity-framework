@@ -6,7 +6,7 @@ import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -164,6 +164,25 @@ HUB_ARTIFACT_NAMES = (
 )
 
 
+OPEN_IMAGES_DATASET = "open-images-v7"
+OPEN_IMAGES_URL = "https://storage.googleapis.com/openimages/web/index.html"
+
+
+def load_coco_class_names(annotations_path: Path | str) -> List[str]:
+    """Class names of a COCO JSON in category-id order.
+
+    This is the order :class:`CocoDetectionDataset` maps categories to
+    contiguous class indices, so ``names[i]`` is the name of class ``i``.
+    """
+
+    payload = json.loads(Path(annotations_path).read_text())
+    categories = payload.get("categories") or []
+    if not categories:
+        raise ValueError(f"{annotations_path} has no categories")
+    ordered = sorted(categories, key=lambda category: int(category["id"]))
+    return [str(category["name"]) for category in ordered]
+
+
 @dataclass(frozen=True)
 class DetectionImageMetadata:
     """Geometry required to restore letterboxed predictions to source pixels."""
@@ -273,6 +292,8 @@ def _dataset_metadata(
                 "pascal-voc",
                 "voc",
             ),
+            "openimages": ("Open Images V7", "open_images_v7", "open-images-v7", "openimages"),
+            "openimagesv7": ("Open Images V7", "open_images_v7", "open-images-v7", "openimages"),
         }
         if normalized not in explicit:
             raise ValueError(f"unsupported detection dataset: {dataset}")
@@ -294,6 +315,7 @@ def _model_card(
     class_names: Sequence[str],
     training: bool,
     dataset: Optional[str] = None,
+    nvfp4: bool = False,
 ) -> str:
     model_name = repo_id.split("/")[-1]
     image_size = config.image_size if config is not None else 640
@@ -388,10 +410,44 @@ pixels."""
         initialization = "Random initialization; no external detector or classification backbone"
         training_role = "Full-detector COCO 2017 training"
         augmentation = "EMA, multi-resolution, Mosaic, MixUp, Copy-Paste and random erasing"
+    elif dataset_key == "openimages":
+        initialization = (
+            "Random initialization; no COCO, Ultralytics or other external detector or "
+            "classification weights"
+        )
+        training_role = (
+            f"Full-detector Open Images V7 training (train split, "
+            f"{len(class_names)} boxable classes)"
+        )
+        augmentation = "EMA, multi-resolution, 16-tile Mosaic, MixUp and random erasing"
     else:
         initialization = "Random initialization or an explicitly documented task checkpoint"
         training_role = f"{dataset_name} detector training"
         augmentation = "EMA and task-specific detection augmentation"
+    precision_line = (
+        "- Precision: NVFP4 (4-bit) training of the vision tower projections with "
+        "Transformer Engine on NVIDIA RTX 5090 (Blackwell) GPUs\n"
+        if nvfp4
+        else ""
+    )
+    data_section = ""
+    if dataset_key == "openimages":
+        data_section = f"""
+## Training data and attribution
+
+Trained on the **Open Images V7** dataset ([{OPEN_IMAGES_URL}]({OPEN_IMAGES_URL})),
+train split, bounding boxes for the {len(class_names)} boxable classes.
+
+- Annotations: Copyright Google LLC, licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Images: listed as having a
+  [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) license by their
+  Flickr authors. Google did not verify the license of each image.
+
+Open Images V7 is by Kuznetsova, Rom, Alldrin et al., *The Open Images Dataset V4:
+Unified image classification, object detection, and visual relationship detection
+at scale*, IJCV 2020. This model and its weights are not endorsed by Google.
+"""
     return f"""---
 license: cc-by-nc-4.0
 library_name: complexity-framework
@@ -442,8 +498,8 @@ for an explicit temporal video input branch.
 - Initialization: {initialization}
 - Role: {training_role}
 - Training: {augmentation}
-- Framework: [Complexity Framework](https://github.com/Complexity-ML/complexity-framework)
-
+{precision_line}- Framework: [Complexity Framework](https://github.com/Complexity-ML/complexity-framework)
+{data_section}
 ## Limitations
 
 This is a research checkpoint under CC BY-NC 4.0. Validate accuracy, calibration,
@@ -465,6 +521,13 @@ def _validate_release_metrics(values: object, *, branch: str) -> None:
         raise ValueError(f"{branch} checkpoint must be selected by official COCO mAP50-95")
     if values["map50"] != values["coco_map50"] or values["map50_95"] != values["coco_map50_95"]:
         raise ValueError(f"{branch} public mAP fields must match official COCOeval")
+
+
+def _validate_native_open_images_release(checkpoint: Path) -> None:
+    provenance = read_detector_provenance(checkpoint)
+    validate_native_random_init_provenance(provenance, dataset=OPEN_IMAGES_DATASET)
+    if not any((checkpoint / name).is_file() for name in ("ema.safetensors", "model.safetensors")):
+        raise ValueError("checkpoint does not contain detector weights")
 
 
 def _validate_native_coco_release(checkpoint: Path, dataset: Optional[str]) -> None:
@@ -495,6 +558,7 @@ def export_detector_for_hub(
     training: bool = False,
     dataset: Optional[str] = None,
     require_native_random_init: bool = False,
+    nvfp4: bool = False,
 ) -> Path:
     """Build a complete Hub upload folder, or a card-only training draft."""
 
@@ -505,7 +569,10 @@ def export_detector_for_hub(
     if require_native_random_init and checkpoint is None:
         raise ValueError("native release validation requires a checkpoint")
     if checkpoint is not None and require_native_random_init:
-        _validate_native_coco_release(Path(checkpoint), dataset)
+        if _dataset_metadata(class_names, dataset)[3] == "openimages":
+            _validate_native_open_images_release(Path(checkpoint))
+        else:
+            _validate_native_coco_release(Path(checkpoint), dataset)
 
     output.mkdir(parents=True, exist_ok=True)
     for name in HUB_ARTIFACT_NAMES:
@@ -565,6 +632,7 @@ def export_detector_for_hub(
             class_names=class_names,
             training=training,
             dataset=dataset,
+            nvfp4=nvfp4,
         )
     )
     return output

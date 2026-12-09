@@ -9,6 +9,7 @@ from complexity.generative.detection.hub import (
     COCO_CLASS_NAMES,
     VOC_CLASS_NAMES,
     export_detector_for_hub,
+    load_coco_class_names,
     upload_detector_to_hub,
 )
 
@@ -16,7 +17,20 @@ from complexity.generative.detection.hub import (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-id", default="AETHORIA-AI/TR-HASH-Vision-v8-2M-COCO")
-    parser.add_argument("--dataset", choices=("coco", "voc"), default="coco")
+    parser.add_argument("--dataset", choices=("coco", "voc", "openimages"), default="coco")
+    parser.add_argument(
+        "--class-names-from",
+        type=Path,
+        default=None,
+        help="COCO annotations JSON whose categories (in id order) name the classes; "
+        "required for --dataset openimages",
+    )
+    parser.add_argument(
+        "--nvfp4",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="state NVFP4 training in the card (default: on for openimages)",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument(
         "--output", type=Path, default=Path("artifacts/hf/tr-hash-vision-v8-2m-coco")
@@ -31,7 +45,13 @@ def main() -> None:
     args = parse_args()
     if not args.training and args.checkpoint is None:
         raise ValueError("--checkpoint is required unless --training is selected")
-    class_names = COCO_CLASS_NAMES if args.dataset == "coco" else VOC_CLASS_NAMES
+    if args.class_names_from is not None:
+        class_names = load_coco_class_names(args.class_names_from)
+    elif args.dataset == "openimages":
+        raise ValueError("--dataset openimages requires --class-names-from")
+    else:
+        class_names = COCO_CLASS_NAMES if args.dataset == "coco" else VOC_CLASS_NAMES
+    nvfp4 = args.dataset == "openimages" if args.nvfp4 is None else args.nvfp4
     export_detector_for_hub(
         args.output,
         args.repo_id,
@@ -39,7 +59,8 @@ def main() -> None:
         class_names=class_names,
         training=args.training,
         dataset=args.dataset,
-        require_native_random_init=not args.training and args.dataset == "coco",
+        require_native_random_init=not args.training and args.dataset in ("coco", "openimages"),
+        nvfp4=nvfp4,
     )
     print(f"prepared Hugging Face folder: {args.output}")
     if args.push:

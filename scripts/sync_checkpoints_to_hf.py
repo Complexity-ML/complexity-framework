@@ -58,7 +58,24 @@ def is_complete_checkpoint(path: Path) -> bool:
     # HF-compatible snapshot: model.safetensors only, no checkpoint.pt.
     if path.name == "final":
         return (path / "model.safetensors").exists()
-    return (path / "checkpoint.pt").exists() or any(path.glob("*.metadata"))
+    # Detector checkpoints (complexity.vision.detection) write training_state.pt
+    # last, atomically, after their safetensors payloads.
+    return (
+        (path / "checkpoint.pt").exists()
+        or (path / "training_state.pt").exists()
+        or any(path.glob("*.metadata"))
+    )
+
+
+def checkpoint_fingerprint(path: Path) -> str:
+    """Identity of a checkpoint's content: mutable tags such as ``best`` are
+    rewritten in place by the trainer and must then be uploaded again."""
+    for marker in ("checkpoint.pt", "training_state.pt", "model.safetensors"):
+        candidate = path / marker
+        if candidate.is_file():
+            stat = candidate.stat()
+            return f"{marker}:{stat.st_mtime_ns}:{stat.st_size}"
+    return ""
 
 
 def checkpoint_step(path: Path) -> int:
@@ -89,8 +106,9 @@ def load_state(state_path: Path) -> dict:
         state = json.loads(state_path.read_text())
         state.setdefault("uploaded", [])
         state.setdefault("destinations", {})
+        state.setdefault("fingerprints", {})
         return state
-    return {"uploaded": [], "destinations": {}}
+    return {"uploaded": [], "destinations": {}, "fingerprints": {}}
 
 
 def save_state(state_path: Path, state: dict) -> None:
@@ -112,6 +130,7 @@ def sync_once(
     state = load_state(state_path)
     uploaded = set(state["uploaded"])
     destinations = dict(state["destinations"])
+    fingerprints = dict(state["fingerprints"])
 
     # Watch every checkpoint tag the trainer can produce (token_pack_*,
     # final_*, interrupted_*, best_*, step_*, ...), not just token-pack
@@ -137,7 +156,12 @@ def sync_once(
         # A checkpoint is only current when both its local identity and exact
         # Hub destination match. This prevents a stale state file from
         # silently preserving an obsolete, deeply nested repository layout.
-        if pack_dir.name in uploaded and destinations.get(pack_dir.name) == repository_path:
+        fingerprint = checkpoint_fingerprint(pack_dir)
+        if (
+            pack_dir.name in uploaded
+            and destinations.get(pack_dir.name) == repository_path
+            and fingerprints.get(pack_dir.name, fingerprint) == fingerprint
+        ):
             continue
         logger.info(f"Uploading {pack_dir.name} as {repository_name} to {repo_id} ...")
         api.upload_folder(
@@ -149,8 +173,10 @@ def sync_once(
         )
         uploaded.add(pack_dir.name)
         destinations[pack_dir.name] = repository_path
+        fingerprints[pack_dir.name] = fingerprint
         state["uploaded"] = sorted(uploaded)
         state["destinations"] = destinations
+        state["fingerprints"] = fingerprints
         save_state(state_path, state)
         logger.info(f"Uploaded {pack_dir.name}")
 
@@ -158,8 +184,11 @@ def sync_once(
     # would make pruning treat it as the OLDEST checkpoint and delete it
     # first — it must never be pruned locally, cleanup_tr_hash_200m_checkpoints.py
     # is the only thing allowed to manage its lifecycle.
+    # The same holds for every other checkpoint without a numeric step suffix
+    # (``best``, ``best_nms_free``): they are rewritten in place and are what a
+    # release publishes, so only step-numbered checkpoints are ever pruned.
     uploaded_local = sorted(
-        (p for p in candidates if p.name in uploaded and p.name != "final"),
+        (p for p in candidates if p.name in uploaded and checkpoint_step(p) >= 0),
         key=checkpoint_step,
     )
     to_prune = uploaded_local[:-keep_local] if keep_local > 0 else uploaded_local

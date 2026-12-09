@@ -3,9 +3,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from PIL import Image
-from safetensors.torch import load_file, save_file
-
 from complexity.generative.detection import (
     COCO_CLASS_NAMES,
     VOC_CLASS_NAMES,
@@ -21,6 +18,8 @@ from complexity.generative.detection.provenance import (
     NATIVE_DETECTOR_IMPLEMENTATION,
     PROVENANCE_FORMAT_VERSION,
 )
+from PIL import Image
+from safetensors.torch import load_file, save_file
 
 
 def _release_metrics(map50: float) -> dict[str, object]:
@@ -274,3 +273,93 @@ def test_training_draft_clears_stale_release_weights(tmp_path: Path):
 
     assert not (output / "model.safetensors").exists()
     assert not (output / "validation.json").exists()
+
+
+def test_load_coco_class_names_uses_category_id_order(tmp_path: Path):
+    from complexity.vision.detection import load_coco_class_names
+
+    annotations = tmp_path / "annotations.json"
+    annotations.write_text(
+        json.dumps(
+            {
+                "images": [],
+                "annotations": [],
+                "categories": [
+                    {"id": 3, "name": "Zebra"},
+                    {"id": 1, "name": "Accordion"},
+                    {"id": 2, "name": "Adhesive tape"},
+                ],
+            }
+        )
+    )
+    assert load_coco_class_names(annotations) == ["Accordion", "Adhesive tape", "Zebra"]
+    (tmp_path / "empty.json").write_text(json.dumps({"images": [], "categories": []}))
+    with pytest.raises(ValueError, match="no categories"):
+        load_coco_class_names(tmp_path / "empty.json")
+
+
+def _open_images_checkpoint(path: Path, class_names, *, initialization="random") -> Path:
+    checkpoint = _native_coco_checkpoint(path)
+    config = json.loads((checkpoint / "config.json").read_text())
+    config["num_classes"] = len(class_names)
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    provenance = json.loads((checkpoint / "provenance.json").read_text())
+    provenance["dataset"] = "open-images-v7"
+    provenance["initialization"] = initialization
+    (checkpoint / "provenance.json").write_text(json.dumps(provenance))
+    return checkpoint
+
+
+def test_open_images_release_card_names_dataset_licenses_and_nvfp4(tmp_path: Path):
+    class_names = [f"Class {index}" for index in range(601)]
+    checkpoint = _open_images_checkpoint(tmp_path / "run" / "best", class_names)
+
+    output = export_detector_for_hub(
+        tmp_path / "hub",
+        "AETHORIA-AI/TR-HASH-Vision-v8-2M-OpenImages",
+        checkpoint=checkpoint,
+        class_names=class_names,
+        dataset="openimages",
+        require_native_random_init=True,
+        nvfp4=True,
+    )
+
+    card = (output / "README.md").read_text()
+    assert "- open-images-v7" in card
+    assert "name: Open Images V7" in card
+    assert "train split, bounding boxes for the 601 boxable classes" in card
+    assert "Copyright Google LLC, licensed under\n  [CC BY 4.0]" in card
+    assert "[CC BY 2.0](https://creativecommons.org/licenses/by/2.0/)" in card
+    assert "https://storage.googleapis.com/openimages/web/index.html" in card
+    assert "no COCO, Ultralytics or other external detector" in card
+    assert "NVFP4" in card and "RTX 5090" in card
+    assert json.loads((output / "class_names.json").read_text()) == class_names
+    assert (output / "model.safetensors").is_file()
+
+
+def test_open_images_release_rejects_non_random_initialization(tmp_path: Path):
+    class_names = [f"Class {index}" for index in range(601)]
+    checkpoint = _open_images_checkpoint(
+        tmp_path / "run" / "best", class_names, initialization="detector-transfer"
+    )
+    with pytest.raises(ValueError, match="random initialization"):
+        export_detector_for_hub(
+            tmp_path / "hub",
+            "AETHORIA-AI/TR-HASH-Vision-v8-2M-OpenImages",
+            checkpoint=checkpoint,
+            class_names=class_names,
+            dataset="openimages",
+            require_native_random_init=True,
+        )
+
+
+def test_coco_card_does_not_mention_open_images_or_nvfp4(tmp_path: Path):
+    output = export_detector_for_hub(
+        tmp_path / "draft",
+        "AETHORIA-AI/TR-HASH-Vision-v8-2M-COCO",
+        class_names=COCO_CLASS_NAMES,
+        training=True,
+    )
+    card = (output / "README.md").read_text()
+    assert "Open Images" not in card
+    assert "NVFP4" not in card

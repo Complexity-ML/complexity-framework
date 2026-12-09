@@ -476,3 +476,57 @@ def test_transport_fallback_uses_http_during_bounded_xet_cooldown(
         (1800.0, {"HF_HUB_DISABLE_XET": "1"}),
         (300.0, {}),
     ]
+
+
+def _make_detector_checkpoint(base: Path, name: str) -> Path:
+    checkpoint = base / name
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    (checkpoint / "training_state.pt").write_bytes(b"state")
+    return checkpoint
+
+
+def test_sync_once_backs_up_detector_checkpoints_and_never_prunes_best(
+    mod, tmp_path, monkeypatch
+) -> None:
+    """Detector runs write training_state.pt (not checkpoint.pt) and keep their
+    release candidates in the unnumbered ``best`` / ``best_nms_free`` folders,
+    which must survive keep_local pruning for the final publish step."""
+    for name in ("step_000100", "step_000200", "step_000300", "best", "best_nms_free"):
+        _make_detector_checkpoint(tmp_path, name)
+    fake_api = MagicMock()
+    fake_module = type(
+        "hub", (), {"HfApi": lambda token=None: fake_api, "create_repo": MagicMock()}
+    )
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_module)
+
+    mod.sync_once(tmp_path, "org/repo", token="fake", private=True, keep_local=1)
+
+    uploaded = {call.kwargs["path_in_repo"] for call in fake_api.upload_folder.call_args_list}
+    assert uploaded == {"step_000100", "step_000200", "step_000300", "best", "best_nms_free"}
+    remaining = sorted(p.name for p in tmp_path.iterdir() if p.is_dir())
+    assert remaining == ["best", "best_nms_free", "step_000300"]
+
+
+def test_sync_once_reuploads_a_best_checkpoint_rewritten_in_place(
+    mod, tmp_path, monkeypatch
+) -> None:
+    import os
+
+    best = _make_detector_checkpoint(tmp_path, "best")
+    fake_api = MagicMock()
+    fake_module = type(
+        "hub", (), {"HfApi": lambda token=None: fake_api, "create_repo": MagicMock()}
+    )
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_module)
+
+    mod.sync_once(tmp_path, "org/repo", token="fake", private=True, keep_local=1)
+    mod.sync_once(tmp_path, "org/repo", token="fake", private=True, keep_local=1)
+    assert fake_api.upload_folder.call_count == 1
+
+    state_file = best / "training_state.pt"
+    state_file.write_bytes(b"newer state")
+    stat = state_file.stat()
+    os.utime(state_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    mod.sync_once(tmp_path, "org/repo", token="fake", private=True, keep_local=1)
+    assert fake_api.upload_folder.call_count == 2

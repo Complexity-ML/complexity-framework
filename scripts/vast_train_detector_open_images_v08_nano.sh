@@ -29,6 +29,14 @@ export WARMUP_EPOCHS="${WARMUP_EPOCHS:-1.0}"
 export EPOCHS="${EPOCHS:-20}"
 export NVFP4="${NVFP4:-1}"
 
+# Transformer Engine needs cuDNN >= 9.12; Vast images ship an older system
+# cuDNN, so point TE at the pip wheel's copy when it is installed.
+PIP_CUDNN="${PIP_CUDNN:-/venv/main/lib/python3.12/site-packages/nvidia/cudnn}"
+if [[ -z "${CUDNN_HOME:-}" && -d "$PIP_CUDNN/lib" ]]; then
+  export CUDNN_HOME="$PIP_CUDNN"
+  export LD_LIBRARY_PATH="$PIP_CUDNN/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 for path in "$TRAIN_ANNOTATIONS" "$VALIDATION_ANNOTATIONS"; do
   if [[ ! -f "$REPO_ROOT/$path" && ! -f "$path" ]]; then
     echo "[error] missing $path; run scripts/prepare_open_images_shards.py first" >&2
