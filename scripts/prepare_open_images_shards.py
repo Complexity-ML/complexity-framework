@@ -54,7 +54,8 @@ def fetch(url: str, target: Path) -> Path:
     if target.is_file():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(target.suffix + ".part")
+    # Per-process partial name: concurrent --num-procs runs may fetch the same file.
+    partial = target.with_suffix(f"{target.suffix}.{os.getpid()}.part")
     print(f"[download] {url}", flush=True)
     with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as handle:
         shutil.copyfileobj(response, handle, length=1 << 22)
@@ -97,13 +98,29 @@ def download_image(split: str, image_id: str, target: Path, retries: int) -> tup
                 payload = response.read()
             with Image.open(io.BytesIO(payload)) as image:
                 width, height = image.size
-            target.write_bytes(payload)
+            # Write then rename: a killed process never leaves a truncated .jpg.
+            partial = target.with_suffix(".jpg.part")
+            partial.write_bytes(payload)
+            partial.replace(target)
             return width, height
         except Exception:
             if attempt == retries:
                 raise
             time.sleep(2**attempt)
     raise AssertionError("unreachable")
+
+
+def complete_image_size(path: Path) -> tuple[int, int] | None:
+    """Size of an already-downloaded JPEG, or None if it is truncated/corrupt."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(-2, os.SEEK_END)
+            if handle.read(2) != b"\xff\xd9":
+                return None
+        with Image.open(path) as image:
+            return image.size
+    except (OSError, ValueError):
+        return None
 
 
 def coco_annotations(rows, width, height, image_index, next_id, label_to_id, keep_groups):
@@ -138,24 +155,31 @@ def build_shard(split, shard_index, batch, split_root, categories, label_to_id, 
         return name, None
     images_dir = shard_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
+    for leftover in images_dir.glob("*.part"):
+        leftover.unlink(missing_ok=True)
 
     def one(item):
         image_id, _ = item
         target = images_dir / f"{image_id}.jpg"
         if target.is_file():
-            with Image.open(target) as image:
-                return image.size
+            size = complete_image_size(target)
+            if size is not None:
+                return size
+            target.unlink(missing_ok=True)
         return download_image(split, image_id, target, args.retries)
 
+    started = time.time()
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        futures = [pool.submit(one, item) for item in batch]
-        sizes = []
-        for future in futures:
+        futures = {pool.submit(one, item): index for index, item in enumerate(batch)}
+        sizes = [None] * len(batch)
+        for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
             try:
-                sizes.append(future.result())
+                sizes[futures[future]] = future.result()
             except Exception as error:  # missing/removed Flickr images are skipped
-                sizes.append(None)
                 print(f"[warn] {name}: {error}", file=sys.stderr, flush=True)
+            if done % 2000 == 0:
+                rate = done / max(time.time() - started, 1e-6)
+                print(f"[progress] {name}: {done}/{len(batch)} ({rate:.0f} img/s)", flush=True)
 
     images, annotations, failed = [], [], 0
     for (image_id, rows), size in zip(batch, sizes):
@@ -212,7 +236,8 @@ def merge_shards(split_root: Path, categories) -> int:
                     "image_id": annotation["image_id"] + offset_image,
                 }
             )
-    tmp = split_root / "annotations.json.part"
+    # Per-process temp name: concurrent --num-procs merges never collide.
+    tmp = split_root / f"annotations.json.{os.getpid()}.part"
     tmp.write_text(
         json.dumps(
             {
@@ -241,9 +266,17 @@ def main() -> None:
         default=True,
         help="keep IsGroupOf boxes (marked iscrowd=1; the trainer treats them as boxes)",
     )
+    parser.add_argument(
+        "--num-procs", type=int, default=1, help="split shards across N concurrent processes"
+    )
+    parser.add_argument(
+        "--proc-index", type=int, default=0, help="build only shards with index %% N == K"
+    )
     args = parser.parse_args()
     if args.shard_size <= 0 or args.workers <= 0:
         parser.error("--shard-size and --workers must be positive")
+    if args.num_procs <= 0 or not 0 <= args.proc_index < args.num_procs:
+        parser.error("--proc-index must be in [0, --num-procs)")
 
     meta = args.output / "metadata"
     classes = load_classes(fetch(CLASSES_URL, meta / "class-descriptions-boxable.csv"))
@@ -260,6 +293,8 @@ def main() -> None:
     for shard_index, batch in enumerate(chunks(iter_images(boxes), args.shard_size)):
         if args.max_shards and shard_index >= args.max_shards:
             break
+        if shard_index % args.num_procs != args.proc_index:
+            continue
         started = time.time()
         name, result = build_shard(
             args.split, shard_index, batch, split_root, categories, label_to_id, args
