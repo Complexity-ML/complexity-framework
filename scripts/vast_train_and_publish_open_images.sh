@@ -10,13 +10,14 @@ set -euo pipefail
 # vast_train_detector_open_images_v08_nano.sh passes through the environment.
 #
 # Optional crash backup, in a second tmux window while training runs, to a
-# PRIVATE checkpoints repo. It only prunes step_* checkpoints already uploaded;
+# PUBLIC checkpoints repo (this project never creates private repos). It only
+# prunes step_* checkpoints already uploaded;
 # `best`, `best_nms_free` and `final` are never deleted locally, so the publish
 # step below always finds them:
 #   python scripts/sync_checkpoints_to_hf.py \
 #     --checkpoint-dir "$OUTPUT" \
 #     --repo-id "${HF_REPO_ID:-AETHORIA-AI/TR-HASH-Vision-v8-2M-OpenImages}-checkpoints" \
-#     --private --keep-local 2 --poll-interval 300
+#     --no-private --keep-local 2 --poll-interval 300
 # (it reads HF_TOKEN or --hf-token-file; export HF_TOKEN="$(cat ~/.cache/huggingface/token)"
 # in that window, never on the command line).
 REPO_ROOT="${REPO_ROOT:-/workspace/complexity-framework}"
