@@ -117,13 +117,26 @@ class DomainSelfAttention(nn.Module):
         batch, length, width = x.shape
         if route_ids is None:
             raise ValueError("TR-HASH attention requires original route_ids")
-        q_weight, k_weight, v_weight = self.qkv.weight.split(
-            (width, self.head_dim, self.head_dim), dim=0
-        )
-        q = F.linear(x, q_weight).view(batch, length, 4, self.head_dim).transpose(1, 2)
-        k = F.linear(x, k_weight).view(batch, length, 1, self.head_dim).transpose(1, 2)
         values = bind_value_channels(x, route_ids, self.layer_index)
-        v = F.linear(values, v_weight).view(batch, length, 1, self.head_dim).transpose(1, 2)
+        if getattr(self.qkv, "uses_nvfp4", False):
+            # Q/K and V read different inputs, so the prepared projection's live
+            # weight slices go through its NVFP4 runtime instead of F.linear.
+            runtime, name = self.qkv.runtime, self.qkv.name
+            qk = runtime.linear(
+                f"{name}.qk", x, self.qkv.weight[: width + self.head_dim], training=self.training
+            )
+            q_flat, k_flat = qk.split((width, self.head_dim), dim=-1)
+            v_weight = self.qkv.weight[width + self.head_dim :]
+            v_flat = runtime.linear(f"{name}.v", values, v_weight, training=self.training)
+        else:
+            q_weight, k_weight, v_weight = self.qkv.weight.split(
+                (width, self.head_dim, self.head_dim), dim=0
+            )
+            q_flat, k_flat = F.linear(x, q_weight), F.linear(x, k_weight)
+            v_flat = F.linear(values, v_weight)
+        q = q_flat.reshape(batch, length, 4, self.head_dim).transpose(1, 2)
+        k = k_flat.reshape(batch, length, 1, self.head_dim).transpose(1, 2)
+        v = v_flat.reshape(batch, length, 1, self.head_dim).transpose(1, 2)
         q, k = self._normalize_qk(q, self.q_norm), self._normalize_qk(k, self.k_norm)
         y = F.scaled_dot_product_attention(
             q,

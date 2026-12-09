@@ -233,3 +233,54 @@ def test_failed_gpu_probe_does_not_replace_model_modules(instrumented_backend, m
     with pytest.raises(RuntimeError, match="probe failed"):
         nvfp4.prepare_nvfp4(model, "cpu")
     assert model[0] is original
+
+
+def test_detector_tower_routes_attention_and_mlp_through_nvfp4(instrumented_backend):
+    from complexity.vision.detection.model import TRHashObjectDetector
+    from complexity.vision.detection.presets import coco_v8_nano_config
+
+    torch.manual_seed(0)
+    model = TRHashObjectDetector(
+        coco_v8_nano_config(image_size=64, num_classes=3, vision_precision="fp32")
+    )
+    reference = copy.deepcopy(model)
+    pixels = torch.randn(2, 3, 64, 64)
+
+    coverage = nvfp4.prepare_nvfp4(model.tower, "cpu")
+
+    assert coverage.linear_modules > 0
+    assert all(
+        type(module) is not torch.nn.Linear for module in model.tower.modules()
+    ), "every tower projection must be prepared"
+    assert type(model.head) is type(reference.head)  # neck and heads stay floating
+    assert model.state_dict().keys() == reference.state_dict().keys()
+
+    expected = reference.tower(pixels)
+    InstrumentedLinear.calls = []
+    actual = model.tower(pixels)
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    # Q/K and V of every spatial attention block go through the NVFP4 runtime.
+    kernel_names = {key[0] for key in model.tower._nvfp4_runtime._kernels}
+    blocks = len(model.tower.blocks)
+    assert sum(name.endswith("attention.qkv.qk") for name in kernel_names) == blocks
+    assert sum(name.endswith("attention.qkv.v") for name in kernel_names) == blocks
+    hidden = model.config.vision_hidden_size
+    head_dim = hidden // 4
+
+    sum(level.float().square().mean() for level in actual).backward()
+    block = model.tower.blocks[0]
+    assert block.attention.qkv.weight.grad is not None
+    assert block.attention.qkv.weight.grad[hidden + head_dim :].abs().sum() > 0
+    assert block.attention.out.weight.grad is not None
+
+
+def test_detector_training_cli_exposes_nvfp4(monkeypatch):
+    from complexity.vision.detection import training
+
+    base = ["train", "--output", "out", "--optimizer", "musgd"]
+    monkeypatch.setattr("sys.argv", [*base, "--nvfp4"])
+    assert training.parse_args().nvfp4
+    monkeypatch.setattr("sys.argv", base)
+    assert not training.parse_args().nvfp4

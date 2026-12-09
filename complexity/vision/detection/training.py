@@ -467,6 +467,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default=None, help="Override auto-detected device")
     parser.add_argument("--no-amp", action="store_true", help="Disable CUDA BF16 autocast")
     parser.add_argument(
+        "--nvfp4",
+        action="store_true",
+        help=(
+            "train the TR-HASH backbone tower projections in NVFP4 through Transformer "
+            "Engine (Blackwell / RTX 50 only); stem, neck and heads stay in BF16"
+        ),
+    )
+    parser.add_argument(
         "--require-triton",
         action="store_true",
         help="Fail at startup instead of silently using the PyTorch TR-Hash fallback",
@@ -1492,6 +1500,8 @@ def main() -> None:
     torch.manual_seed(args.seed + distributed.rank)
     device = distributed.device
     use_amp = device.type == "cuda" and not args.no_amp
+    if args.nvfp4 and (device.type != "cuda" or args.no_amp):
+        raise ValueError("--nvfp4 requires a CUDA device and cannot be combined with --no-amp")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     LOGGER.info(
@@ -2150,6 +2160,23 @@ def main() -> None:
             min_ratio=args.min_lr_ratio,
         ),
     )
+    nvfp4_tower: torch.nn.Module | None = None
+    if args.nvfp4:
+        # After EMA construction: the EMA copy stays a plain BF16 module used for
+        # validation. Parameter identities are preserved, so the optimizer is valid.
+        from ...training.nvfp4 import prepare_nvfp4
+
+        coverage = prepare_nvfp4(model.tower, device)
+        nvfp4_tower = model.tower
+        LOGGER.info(
+            "NVFP4 backbone tower: %d linear projections, %d expert projections "
+            "(sm_%d%d, rht=%s, stochastic_rounding=%s); stem/neck/heads stay BF16",
+            coverage.linear_modules,
+            coverage.routed_expert_projections,
+            *coverage.compute_capability,
+            not coverage.disable_rht,
+            not coverage.disable_stochastic_rounding,
+        )
     compiled_model: torch.nn.Module = model
     if args.compile_mode != "none":
         if device.type != "cuda":
@@ -2360,7 +2387,18 @@ def main() -> None:
                     )
             targets = [target.to(device, non_blocking=device.type == "cuda") for target in targets]
 
-            autocast = torch.autocast("cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+            if nvfp4_tower is not None:
+                from ...training.nvfp4 import nvfp4_autocast, nvfp4_mark_microbatch
+
+                nvfp4_mark_microbatch(
+                    nvfp4_tower,
+                    batch_index % accumulation_steps == 0 or batch_index == batches_to_skip,
+                )
+                autocast = nvfp4_autocast(nvfp4_tower)
+            else:
+                autocast = (
+                    torch.autocast("cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+                )
             sync_context = (
                 training_model.no_sync()
                 if distributed.enabled and not optimizer_boundary
@@ -2396,6 +2434,10 @@ def main() -> None:
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
+            if nvfp4_tower is not None:
+                from ...training.nvfp4 import nvfp4_mark_microbatch
+
+                nvfp4_mark_microbatch(nvfp4_tower, None)
             if ema is not None:
                 ema.update(model)
 

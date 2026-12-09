@@ -165,7 +165,7 @@ COMMAND=(torchrun --standalone --nproc_per_node "$NPROC_PER_NODE"
   --output "$OUTPUT"
   "${DATA_ARGS[@]}"
   --training-purpose "$TRAINING_PURPOSE"
-  --provenance-dataset coco-2017
+  --provenance-dataset "${PROVENANCE_DATASET:-coco-2017}"
   --architecture-version "$ARCHITECTURE_VERSION"
   --key-value-heads "$KEY_VALUE_HEADS"
   --image-size 640
@@ -272,6 +272,10 @@ if (( ${#FEATURES[@]} )); then
 fi
 if [[ -n "${RESUME_CHECKPOINT:-}" ]]; then
   COMMAND+=(--resume "$RESUME_CHECKPOINT")
+fi
+if [[ "${NVFP4:-0}" == "1" ]]; then
+  # Backbone tower projections in NVFP4 (RTX 50 / Blackwell + Transformer Engine).
+  COMMAND+=(--nvfp4)
 fi
 
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
