@@ -20,6 +20,9 @@ set -euo pipefail
 #     --no-private --keep-local 2 --poll-interval 300
 # (it reads HF_TOKEN or --hf-token-file; export HF_TOKEN="$(cat ~/.cache/huggingface/token)"
 # in that window, never on the command line).
+#
+# Fail-safe, in a third window, so a crash never leaves the box billing idle:
+#   scripts/vast_watchdog.sh /workspace/train.log 20
 REPO_ROOT="${REPO_ROOT:-/workspace/complexity-framework}"
 OI_ROOT="${OI_ROOT:-artifacts/OpenImagesV7}"
 export OUTPUT="${OUTPUT:-artifacts/detector_open_images_v08_nano}"
@@ -54,3 +57,4 @@ echo "[publish] $CHECKPOINT -> https://huggingface.co/$HF_REPO_ID"
   --output "artifacts/hf/$(basename "$HF_REPO_ID" | tr '[:upper:]' '[:lower:]')" \
   --push \
   --public
+echo "[publish] done: https://huggingface.co/$HF_REPO_ID"

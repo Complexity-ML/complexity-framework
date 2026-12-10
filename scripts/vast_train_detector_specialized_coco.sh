@@ -160,6 +160,10 @@ case "$ABLATION" in
     ;;
 esac
 
+# If one GPU dies, every rank must exit (non-zero) instead of hanging in NCCL.
+export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
+export DETECTOR_PG_TIMEOUT_MINUTES="${DETECTOR_PG_TIMEOUT_MINUTES:-30}"
+
 COMMAND=(torchrun --standalone --nproc_per_node "$NPROC_PER_NODE"
   -m complexity.generative.detection.training
   --output "$OUTPUT"

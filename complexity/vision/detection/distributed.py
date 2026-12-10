@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Sequence
@@ -52,7 +53,15 @@ class DistributedContext:
             raise RuntimeError("detector DDP currently requires CUDA")
         local_rank = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl")
+        # A bounded collective timeout: if one rank dies (GPU Xid, OOM, ...)
+        # the others abort instead of waiting forever on NCCL while the
+        # machine keeps billing. Must exceed the slowest rank-0-only phase
+        # (official COCO evaluation, checkpoint writes).
+        timeout_minutes = float(os.environ.get("DETECTOR_PG_TIMEOUT_MINUTES", "30"))
+        dist.init_process_group(
+            backend="nccl",
+            timeout=datetime.timedelta(minutes=timeout_minutes),
+        )
         return cls(
             device=torch.device("cuda", local_rank),
             rank=dist.get_rank(),
