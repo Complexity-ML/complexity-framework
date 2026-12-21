@@ -37,9 +37,9 @@ from .data import (
     YoloDetectionDataset,
     collate_detection,
 )
-from .gpu_augmentations import GPUDetectionAugmenter
 from .distributed import DistributedContext
 from .ema import ModelEMA
+from .gpu_augmentations import GPUDetectionAugmenter
 from .metrics import DetectionMetricsAccumulator
 from .model import TRHashObjectDetector
 from .provenance import (
@@ -48,6 +48,7 @@ from .provenance import (
     read_detector_provenance,
     validate_native_random_init_provenance,
 )
+from .step_profiler import StepProfiler
 
 LOGGER = logging.getLogger("tr_hash_detector")
 TRITON_BACKENDS = frozenset({"fused_cuda", "cggr"})
@@ -2419,6 +2420,8 @@ def main() -> None:
         distributed.barrier()
 
     optimizer.zero_grad(set_to_none=True)
+    # COMPLEXITY_PROFILE_STEPS=SKIP:ACTIVE profiles a few batches and stops.
+    step_profiler = StepProfiler.from_env(args.output, is_main=distributed.is_main, device=device)
     for epoch in range(start_epoch, args.epochs):
         epoch_batches = epoch_batch_schedule[epoch]
         if epoch_dataset is not None and hasattr(epoch_dataset, "set_epoch"):
@@ -2447,12 +2450,17 @@ def main() -> None:
         )
         processed_batches = batches_to_skip
         for batch_index, (pixel_values, targets) in enumerate(progress, start=batches_to_skip):
+            if step_profiler.begin_batch():
+                LOGGER.info("Profiling finished: report in %s", args.output / "profile")
+                return
             processed_batches = batch_index + 1
             group_size, optimizer_boundary = accumulation_group(
                 batch_index,
                 epoch_batches=epoch_batches,
                 accumulation_steps=accumulation_steps,
             )
+            data_section = step_profiler.section("data to device + augment")
+            data_section.__enter__()
             pixel_values = pixel_values.to(device, non_blocking=device.type == "cuda")
             if device_augmenter is not None:
                 pixel_values, targets = device_augmenter(
@@ -2474,6 +2482,7 @@ def main() -> None:
                         (runtime_size, runtime_size),
                     )
             targets = [target.to(device, non_blocking=device.type == "cuda") for target in targets]
+            data_section.__exit__(None, None, None)
 
             if nvfp4_tower is not None:
                 from ...training.nvfp4 import nvfp4_autocast, nvfp4_mark_microbatch
@@ -2494,40 +2503,47 @@ def main() -> None:
             )
             with sync_context:
                 with autocast:
-                    raw = training_model(
-                        pixel_values,
-                        return_branches=config.end_to_end,
-                        return_auxiliary=bool(
-                            config.gate_calibration_loss_weight
-                            or config.object_contrastive_loss_weight
-                        ),
-                    )
-                    losses = model.compute_loss(
-                        raw,
-                        targets,
-                        training_progress=step / max(total_steps - 1, 1),
-                    )
-                (losses["loss"] / group_size).backward()
-            for name, value in losses.items():
-                running_losses[name] = running_losses.get(name, 0.0) + float(value.detach())
+                    with step_profiler.section("forward"):
+                        raw = training_model(
+                            pixel_values,
+                            return_branches=config.end_to_end,
+                            return_auxiliary=bool(
+                                config.gate_calibration_loss_weight
+                                or config.object_contrastive_loss_weight
+                            ),
+                        )
+                    with step_profiler.section("loss + assignment"):
+                        losses = model.compute_loss(
+                            raw,
+                            targets,
+                            training_progress=step / max(total_steps - 1, 1),
+                        )
+                with step_profiler.section("backward"):
+                    (losses["loss"] / group_size).backward()
+            with step_profiler.section("loss readback (sync)"):
+                for name, value in losses.items():
+                    running_losses[name] = running_losses.get(name, 0.0) + float(value.detach())
             running_loss_steps += 1
             if not optimizer_boundary:
+                step_profiler.end_batch()
                 continue
 
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
-                1.0,
-                foreach=False if device.type == "mps" else None,
-            )
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            if nvfp4_tower is not None:
-                from ...training.nvfp4 import nvfp4_mark_microbatch
+            with step_profiler.section("optimizer"):
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
+                    1.0,
+                    foreach=False if device.type == "mps" else None,
+                )
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                if nvfp4_tower is not None:
+                    from ...training.nvfp4 import nvfp4_mark_microbatch
 
-                nvfp4_mark_microbatch(nvfp4_tower, None)
+                    nvfp4_mark_microbatch(nvfp4_tower, None)
             if ema is not None:
-                ema.update(model)
+                with step_profiler.section("ema"):
+                    ema.update(model)
 
             step += 1
             if step % args.log_steps == 0:
@@ -2579,6 +2595,7 @@ def main() -> None:
                 running_loss_steps = 0
             if args.save_steps and step % args.save_steps == 0:
                 write_checkpoint(epoch=epoch, batch_in_epoch=batch_index + 1)
+            step_profiler.end_batch()
 
         verify_loader_cardinality(
             loader,
