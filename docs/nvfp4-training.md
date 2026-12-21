@@ -12,10 +12,32 @@ Install a CUDA PyTorch build suitable for the RTX 50 host first, following the
 NVIDIA/Transformer Engine requirements, then install the framework integration:
 
 ```sh
-python -m pip install -e '.[nvfp4]'
-python -m complexity.training.nvfp4 --device cuda:0
+bash scripts/install_nvfp4.sh
 python -m pytest -q tests/test_nvfp4.py
 ```
+
+`scripts/install_backend.sh cuda` already calls it when the first GPU is
+Blackwell (`NVFP4_INSTALL=0` skips it). The script handles three problems of a
+plain `pip install -e '.[nvfp4]'`:
+
+- Transformer Engine has no prebuilt extension for every PyTorch release, so
+  pip builds it from source;
+- pip's build isolation would compile against a temporary torch instead of the
+  installed CUDA torch;
+- Transformer Engine needs cuDNN 9.12 or later, while many images (Vast, older
+  NGC) ship an older system cuDNN. The script installs the pip cuDNN wheel, and
+  `scripts/nvfp4_env.sh` points `CUDNN_HOME` and `LD_LIBRARY_PATH` at it.
+
+Launchers that train with `NVFP4=1` source `scripts/nvfp4_env.sh` and stop
+before loading data when Transformer Engine cannot be imported. A custom
+launcher needs the same line:
+
+```sh
+source scripts/nvfp4_env.sh
+```
+
+It ends with `python -m complexity.training.nvfp4 --device cuda:0`, a real NVFP4
+forward and backward calculation.
 
 The capability command performs a real NVFP4 forward and backward calculation.
 Preparation also runs this probe before replacing any model modules. Missing

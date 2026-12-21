@@ -184,7 +184,9 @@ def _nvidia_backend(device):
             from transformer_engine.pytorch.quantization import is_nvfp4_available
         except (ImportError, OSError) as exc:
             raise RuntimeError(
-                'Install the NVIDIA backend with pip install "complexity-framework[nvfp4]"'
+                "Install the NVIDIA backend with: bash scripts/install_nvfp4.sh "
+                '(builds Transformer Engine against this torch with cuDNN >= 9.12; '
+                'plain pip install "complexity-framework[nvfp4]" may fail to build)'
             ) from exc
         available, reason = is_nvfp4_available(return_reason=True)
         if not available:

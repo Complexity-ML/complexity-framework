@@ -90,3 +90,11 @@ print(f"complexity={complexity.__version__} torch={torch.__version__}")
 print(f"CUDA/ROCm available={torch.cuda.is_available()}")
 print(f"MPS available={hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()}")
 PYEOF
+# NVFP4 is the default training precision: on Blackwell (compute capability
+# >= 10.0) also build Transformer Engine. NVFP4_INSTALL=0 skips it.
+if [[ "$CF_BACKEND" == cuda && "${NVFP4_INSTALL:-1}" != 0 ]] && "$CF_PYTHON" -c '
+import sys, torch
+sys.exit(0 if torch.cuda.is_available() and torch.cuda.get_device_capability(0) >= (10, 0) else 1)
+' 2>/dev/null; then
+  PYTHON="$CF_PYTHON" bash "$CF_ROOT/scripts/install_nvfp4.sh"
+fi

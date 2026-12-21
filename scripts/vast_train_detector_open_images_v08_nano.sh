@@ -29,17 +29,8 @@ export WARMUP_EPOCHS="${WARMUP_EPOCHS:-1.0}"
 export EPOCHS="${EPOCHS:-20}"
 export NVFP4="${NVFP4:-1}"
 
-# Transformer Engine needs cuDNN >= 9.12; Vast images ship an older system
-# cuDNN, so point TE at the pip wheel's copy when it is installed.
-# CUDNN_HOME alone is not enough: the runtime library must also win the
-# dynamic-loader search, or torch loads the system cuDNN first.
-PIP_CUDNN="${PIP_CUDNN:-/venv/main/lib/python3.12/site-packages/nvidia/cudnn}"
-if [[ -z "${CUDNN_HOME:-}" && -d "$PIP_CUDNN/lib" ]]; then
-  export CUDNN_HOME="$PIP_CUDNN"
-fi
-if [[ -n "${CUDNN_HOME:-}" && -d "$CUDNN_HOME/lib" && ":${LD_LIBRARY_PATH:-}:" != *":$CUDNN_HOME/lib:"* ]]; then
-  export LD_LIBRARY_PATH="$CUDNN_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
+# cuDNN for NVFP4 (Transformer Engine) is set up by
+# vast_train_detector_specialized_coco.sh through scripts/nvfp4_env.sh.
 
 for path in "$TRAIN_ANNOTATIONS" "$VALIDATION_ANNOTATIONS"; do
   if [[ ! -f "$REPO_ROOT/$path" && ! -f "$path" ]]; then

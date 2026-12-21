@@ -101,6 +101,12 @@ class DomainSelfAttention(nn.Module):
     @staticmethod
     def _normalize_qk(values: torch.Tensor, norm: nn.RMSNorm) -> torch.Tensor:
         if not torch.onnx.is_in_onnx_export():
+            weight = norm.weight
+            if weight is not None and weight.dtype != values.dtype:
+                # Under BF16 autocast the FP32 weight would force PyTorch's
+                # unfused rms_norm (and an FP32 output); the fused kernel
+                # still accumulates in FP32 and gradients reach the FP32 weight.
+                return F.rms_norm(values, norm.normalized_shape, weight.to(values.dtype), norm.eps)
             return norm(values)
         # Opset 17 has no aten::rms_norm. Match RMSNorm's opmath precision,
         # epsilon, learned scale and final input-dtype cast using basic ops.

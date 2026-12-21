@@ -4,6 +4,14 @@ set -euo pipefail
 source "${VENV_ACTIVATE:-/venv/main/bin/activate}"
 cd "${REPO_ROOT:-/workspace/complexity-framework}"
 
+# NVFP4 (Transformer Engine) needs cuDNN >= 9.12: use the pip wheel's copy and
+# stop now, not after loading the dataset, if the backend is missing.
+if [[ "${NVFP4:-0}" == "1" ]]; then
+  # shellcheck source=scripts/nvfp4_env.sh
+  source scripts/nvfp4_env.sh
+  nvfp4_preflight
+fi
+
 ABLATION="${ABLATION:-full}"
 OUTPUT="${OUTPUT:-artifacts/detector_coco_v06_native}"
 TRAINING_PURPOSE="${TRAINING_PURPOSE:-detector-pretraining}"
