@@ -79,13 +79,10 @@ class MuSGD(Optimizer):
             states = [self.state[p] for p in parameters]
 
             if use_muon:
-                muon_buffers = [
-                    state.setdefault("muon_momentum", torch.zeros_like(p))
-                    for state, p in zip(states, parameters)
-                ]
+                muon_buffers = _state_buffers(states, parameters, "muon_momentum")
                 torch._foreach_lerp_(muon_buffers, gradients, 1.0 - momentum)
                 if nesterov:
-                    directions = [g.lerp(b, momentum) for g, b in zip(gradients, muon_buffers)]
+                    directions = torch._foreach_lerp(gradients, muon_buffers, momentum)
                 else:
                     directions = muon_buffers
                 updates = _orthogonalized_updates(directions)
@@ -100,10 +97,7 @@ class MuSGD(Optimizer):
                 sgd_gradients = torch._foreach_add(gradients, parameters, alpha=weight_decay)
             else:
                 sgd_gradients = gradients
-            sgd_buffers = [
-                state.setdefault(sgd_buffer_name, torch.zeros_like(p))
-                for state, p in zip(states, parameters)
-            ]
+            sgd_buffers = _state_buffers(states, parameters, sgd_buffer_name)
             torch._foreach_mul_(sgd_buffers, momentum)
             torch._foreach_add_(sgd_buffers, sgd_gradients)
             if nesterov:
@@ -112,6 +106,24 @@ class MuSGD(Optimizer):
                 sgd_directions = sgd_buffers
             torch._foreach_add_(parameters, sgd_directions, alpha=-sgd_lr)
         return loss
+
+
+def _state_buffers(
+    states: list[dict[str, Any]], parameters: list[torch.Tensor], name: str
+) -> list[torch.Tensor]:
+    """Return each parameter's momentum buffer, creating it only once.
+
+    ``state.setdefault(name, torch.zeros_like(p))`` would allocate and fill a
+    new tensor for every parameter on every step before discarding it.
+    """
+
+    buffers = []
+    for state, parameter in zip(states, parameters):
+        buffer = state.get(name)
+        if buffer is None:
+            buffer = state[name] = torch.zeros_like(parameter)
+        buffers.append(buffer)
+    return buffers
 
 
 def zeroth_power_newton_schulz_batched(matrices: torch.Tensor) -> torch.Tensor:
@@ -137,27 +149,29 @@ def _orthogonalized_updates(directions: list[torch.Tensor]) -> list[torch.Tensor
     """Scaled Muon update for every direction, batching equal matrix shapes."""
 
     updates: list[torch.Tensor | None] = [None] * len(directions)
+    # Bucket by orthogonalized shape and Muon scale, so each bucket is one
+    # batched Newton-Schulz plus one scaling.
     buckets: dict[tuple, list[int]] = {}
     for index, direction in enumerate(directions):
         rows = direction.shape[0]
         cols = direction.numel() // rows
-        key = (min(rows, cols), max(rows, cols), direction.dtype, direction.device)
+        scale = math.sqrt(max(1.0, direction.shape[-2] / direction.shape[-1]))
+        key = (min(rows, cols), max(rows, cols), scale, direction.dtype, direction.device)
         buckets.setdefault(key, []).append(index)
-    for indices in buckets.values():
+    for (_, _, scale, _, _), indices in buckets.items():
         matrices = []
         for index in indices:
             direction = directions[index]
             matrix = direction.reshape(direction.shape[0], -1)
             matrices.append(matrix.mT if matrix.shape[0] > matrix.shape[1] else matrix)
         orthogonal = zeroth_power_newton_schulz_batched(torch.stack(matrices))
-        for position, index in enumerate(indices):
+        if scale != 1.0:
+            orthogonal.mul_(scale)
+        for matrix, index in zip(orthogonal.unbind(0), indices):
             direction = directions[index]
-            shape = direction.shape
-            matrix = orthogonal[position]
             if direction.shape[0] > direction.numel() // direction.shape[0]:
                 matrix = matrix.mT
-            scale = math.sqrt(max(1.0, shape[-2] / shape[-1]))
-            updates[index] = (matrix * scale).reshape(shape)
+            updates[index] = matrix.reshape(direction.shape)
     return updates  # type: ignore[return-value]
 
 

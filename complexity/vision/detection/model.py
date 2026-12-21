@@ -470,49 +470,53 @@ class TRHashObjectDetector(nn.Module):
                 target_values.append(flat_target_values[cursor : cursor + target_count])
                 cursor += target_count
 
+        # Per-target level, radius, top-k and grid for the whole batch, built on
+        # the host from target_values and copied to the device once: a copy per
+        # image cost a host synchronization per image.
+        metadata_rows: list[tuple[float, float, float, float]] = []
+        image_metadata: list[tuple[int, int, int]] = []
+        for image_box_values in target_values:
+            start = len(metadata_rows)
+            max_requested = 0
+            for _, _, width, height, _ in image_box_values:
+                small = (
+                    allow_stal
+                    and self.config.stal_enabled
+                    and max(width, height) <= self.config.stal_small_object_threshold
+                )
+                level = 0 if small else self._level_for_box(width, height, grid_sizes)
+                radius = (
+                    self.config.stal_center_radius
+                    if small
+                    else self.config.assignment_center_radius
+                )
+                requested = assignment_top_k or self.config.assignment_top_k
+                if small and assignment_top_k is None:
+                    requested = max(requested, self.config.stal_top_k)
+                max_requested = max(max_requested, requested)
+                metadata_rows.append((level, radius, requested, grid_sizes[level]))
+            image_metadata.append((start, len(metadata_rows), max_requested))
+        all_metadata = (
+            torch.tensor(metadata_rows, dtype=torch.float32).to(device, non_blocking=True)
+            if metadata_rows
+            else None
+        )
+
         unique_batches: list[tuple[int, torch.Tensor, torch.Tensor, int]] = []
         with torch.no_grad():
-            for image_index, (image_boxes, image_box_values) in enumerate(
-                zip(targets, target_values)
-            ):
+            for image_index, image_boxes in enumerate(targets):
                 target_count = len(image_boxes)
                 if not target_count:
                     continue
 
-                metadata = []
-                for _, _, width, height, _ in image_box_values:
-                    small = (
-                        allow_stal
-                        and self.config.stal_enabled
-                        and max(width, height) <= self.config.stal_small_object_threshold
-                    )
-                    level = 0 if small else self._level_for_box(width, height, grid_sizes)
-                    radius = (
-                        self.config.stal_center_radius
-                        if small
-                        else self.config.assignment_center_radius
-                    )
-                    requested = assignment_top_k or self.config.assignment_top_k
-                    if small and assignment_top_k is None:
-                        requested = max(requested, self.config.stal_top_k)
-                    metadata.append((level, radius, requested))
-
                 target_boxes = image_boxes[:, :4].detach().float()
                 classes = image_boxes[:, 4].long()
-                # One host-to-device copy for all per-target metadata; the
-                # largest requested top-k is known on the host already.
-                metadata_tensor = torch.tensor(
-                    [
-                        (level, radius, requested, grid_sizes[level])
-                        for level, radius, requested in metadata
-                    ],
-                    dtype=torch.float32,
-                ).to(device, non_blocking=True)
+                start, end, host_max_top_k = image_metadata[image_index]
+                metadata_tensor = all_metadata[start:end]
                 levels = metadata_tensor[:, 0].long()
                 radii = metadata_tensor[:, 1]
                 requested_top_k = metadata_tensor[:, 2].long()
                 target_grids = metadata_tensor[:, 3]
-                host_max_top_k = max(value[2] for value in metadata)
 
                 cx, cy, width, height = target_boxes.unbind(-1)
                 center_col = cx[:, None] * target_grids[:, None] - 0.5
