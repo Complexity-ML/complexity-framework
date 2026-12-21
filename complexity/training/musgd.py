@@ -11,24 +11,6 @@ from torch import nn
 from torch.optim import Optimizer
 
 
-def zeroth_power_newton_schulz(matrix: torch.Tensor) -> torch.Tensor:
-    """Approximate the orthogonal factor of one matrix."""
-
-    if matrix.ndim != 2:
-        raise ValueError("MuSGD orthogonalization expects a 2D matrix")
-    transpose = matrix.shape[0] > matrix.shape[1]
-    work = matrix.mT if transpose else matrix
-    dtype = torch.bfloat16 if matrix.device.type == "cuda" else torch.float32
-    work = work.to(dtype)
-    work = work / work.norm().clamp_min(1e-7)
-    a, b, c = 3.4445, -4.7750, 2.0315
-    for _ in range(5):
-        gram = work @ work.mT
-        work = a * work + (b * gram + c * (gram @ gram)) @ work
-    work = work.mT if transpose else work
-    return work.to(matrix.dtype)
-
-
 class MuSGD(Optimizer):
     """Hybrid Muon+SGD optimizer used by YOLO26-style long vision runs.
 
@@ -68,51 +50,115 @@ class MuSGD(Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], torch.Tensor] | None = None):
+        """One MuSGD update, batched across parameters.
+
+        Per parameter: Muon momentum, Newton-Schulz orthogonalization with a
+        per-matrix normalization, then the SGD update, which reads the
+        parameter after its Muon update. The execution is grouped: SGD/momentum updates
+        use ``torch._foreach_*`` and matrices of the same shape are
+        orthogonalized together with batched matmuls. A small vision model has
+        hundreds of parameter tensors, and one Python iteration per tensor
+        made the optimizer step launch-bound on the GPU.
+        """
+
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
         for group in self.param_groups:
+            parameters = [p for p in group["params"] if p.grad is not None]
+            if not parameters:
+                continue
             lr = float(group["lr"])
             momentum = float(group["momentum"])
             weight_decay = float(group["weight_decay"])
             nesterov = bool(group["nesterov"])
             use_muon = bool(group["use_muon"])
-            for parameter in group["params"]:
-                if parameter.grad is None:
-                    continue
-                gradient = parameter.grad
-                state = self.state[parameter]
+            gradients = [p.grad for p in parameters]
+            states = [self.state[p] for p in parameters]
 
-                if use_muon:
-                    muon_buffer = state.setdefault("muon_momentum", torch.zeros_like(parameter))
-                    muon_buffer.lerp_(gradient, 1.0 - momentum)
-                    direction = gradient.lerp(muon_buffer, momentum) if nesterov else muon_buffer
-                    original_shape = direction.shape
-                    matrix = direction.reshape(direction.shape[0], -1)
-                    matrix = zeroth_power_newton_schulz(matrix)
-                    matrix.mul_(math.sqrt(max(1.0, original_shape[-2] / original_shape[-1])))
-                    parameter.add_(
-                        matrix.reshape(original_shape),
-                        alpha=-(lr * self.muon_weight),
-                    )
-                    sgd_buffer_name = "sgd_momentum"
-                    sgd_lr = lr * self.sgd_weight
+            if use_muon:
+                muon_buffers = [
+                    state.setdefault("muon_momentum", torch.zeros_like(p))
+                    for state, p in zip(states, parameters)
+                ]
+                torch._foreach_lerp_(muon_buffers, gradients, 1.0 - momentum)
+                if nesterov:
+                    directions = [g.lerp(b, momentum) for g, b in zip(gradients, muon_buffers)]
                 else:
-                    sgd_buffer_name = "momentum_buffer"
-                    sgd_lr = lr
+                    directions = muon_buffers
+                updates = _orthogonalized_updates(directions)
+                torch._foreach_add_(parameters, updates, alpha=-(lr * self.muon_weight))
+                sgd_buffer_name = "sgd_momentum"
+                sgd_lr = lr * self.sgd_weight
+            else:
+                sgd_buffer_name = "momentum_buffer"
+                sgd_lr = lr
 
-                sgd_gradient = gradient
-                if weight_decay:
-                    sgd_gradient = gradient.add(parameter, alpha=weight_decay)
-                sgd_buffer = state.setdefault(sgd_buffer_name, torch.zeros_like(parameter))
-                sgd_buffer.mul_(momentum).add_(sgd_gradient)
-                sgd_direction = (
-                    sgd_gradient.add(sgd_buffer, alpha=momentum) if nesterov else sgd_buffer
-                )
-                parameter.add_(sgd_direction, alpha=-sgd_lr)
+            if weight_decay:
+                sgd_gradients = torch._foreach_add(gradients, parameters, alpha=weight_decay)
+            else:
+                sgd_gradients = gradients
+            sgd_buffers = [
+                state.setdefault(sgd_buffer_name, torch.zeros_like(p))
+                for state, p in zip(states, parameters)
+            ]
+            torch._foreach_mul_(sgd_buffers, momentum)
+            torch._foreach_add_(sgd_buffers, sgd_gradients)
+            if nesterov:
+                sgd_directions = torch._foreach_add(sgd_gradients, sgd_buffers, alpha=momentum)
+            else:
+                sgd_directions = sgd_buffers
+            torch._foreach_add_(parameters, sgd_directions, alpha=-sgd_lr)
         return loss
+
+
+def zeroth_power_newton_schulz_batched(matrices: torch.Tensor) -> torch.Tensor:
+    """Approximate the orthogonal factor of each matrix of a ``[batch, rows, cols]`` stack.
+
+    Rows must not exceed columns (callers transpose tall matrices first).
+    Each matrix keeps its own Frobenius normalization.
+    """
+
+    if matrices.ndim != 3:
+        raise ValueError("batched MuSGD orthogonalization expects [batch, rows, cols]")
+    dtype = torch.bfloat16 if matrices.device.type == "cuda" else torch.float32
+    work = matrices.to(dtype)
+    work = work / work.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-7)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    for _ in range(5):
+        gram = work @ work.mT
+        work = a * work + (b * gram + c * (gram @ gram)) @ work
+    return work.to(matrices.dtype)
+
+
+def _orthogonalized_updates(directions: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Scaled Muon update for every direction, batching equal matrix shapes."""
+
+    updates: list[torch.Tensor | None] = [None] * len(directions)
+    buckets: dict[tuple, list[int]] = {}
+    for index, direction in enumerate(directions):
+        rows = direction.shape[0]
+        cols = direction.numel() // rows
+        key = (min(rows, cols), max(rows, cols), direction.dtype, direction.device)
+        buckets.setdefault(key, []).append(index)
+    for indices in buckets.values():
+        matrices = []
+        for index in indices:
+            direction = directions[index]
+            matrix = direction.reshape(direction.shape[0], -1)
+            matrices.append(matrix.mT if matrix.shape[0] > matrix.shape[1] else matrix)
+        orthogonal = zeroth_power_newton_schulz_batched(torch.stack(matrices))
+        for position, index in enumerate(indices):
+            direction = directions[index]
+            shape = direction.shape
+            matrix = orthogonal[position]
+            if direction.shape[0] > direction.numel() // direction.shape[0]:
+                matrix = matrix.mT
+            scale = math.sqrt(max(1.0, shape[-2] / shape[-1]))
+            updates[index] = (matrix * scale).reshape(shape)
+    return updates  # type: ignore[return-value]
 
 
 def build_musgd_parameter_groups(

@@ -757,8 +757,7 @@ def load_object_bucket_count_cache(
     expected_shape = (num_classes, 3, 3)
     if tuple(counts.shape) != expected_shape:
         raise ValueError(
-            f"invalid object bucket cache shape {tuple(counts.shape)}; "
-            f"expected {expected_shape}"
+            f"invalid object bucket cache shape {tuple(counts.shape)}; expected {expected_shape}"
         )
     return counts
 
@@ -1831,8 +1830,10 @@ def main() -> None:
         raise ValueError("official COCO evaluation requires a COCO validation dataset")
     if official_coco_evaluation and args.eval_max_detections != 100:
         raise ValueError("official comparable COCO evaluation requires --eval-max-detections 100")
-    if not gpu_augmentation and args.augmentation_backend == "albumentations" and not isinstance(
-        epoch_dataset, (CocoDetectionDataset, YoloDetectionDataset)
+    if (
+        not gpu_augmentation
+        and args.augmentation_backend == "albumentations"
+        and not isinstance(epoch_dataset, (CocoDetectionDataset, YoloDetectionDataset))
     ):
         raise ValueError("Albumentations currently supports random-access COCO/YOLO datasets")
     resolved_eval_backend = args.eval_backend if official_coco_evaluation else "internal"
@@ -2036,7 +2037,7 @@ def main() -> None:
         observed_weights = object_weights[object_counts > 0]
         if observed_weights.numel():
             LOGGER.info(
-                "Object weighting: %d observed class/size/density buckets, " "range %.3f..%.3f",
+                "Object weighting: %d observed class/size/density buckets, range %.3f..%.3f",
                 int((object_counts > 0).sum()),
                 float(observed_weights.min()),
                 float(observed_weights.max()),
@@ -2336,6 +2337,27 @@ def main() -> None:
     best_end_to_end_map50 = -1.0
     running_losses: Dict[str, float] = {}
     running_loss_steps = 0
+    # Per-step losses are summed on the device and read back only when they
+    # are logged or checkpointed: a float() per loss term every step forced a
+    # host-device synchronization that left the GPU idle while the next batch
+    # was prepared.
+    pending_losses: Dict[str, torch.Tensor] = {}
+
+    def accumulate_losses(losses: Mapping[str, torch.Tensor]) -> None:
+        for name, value in losses.items():
+            value = value.detach().float()
+            previous = pending_losses.get(name)
+            pending_losses[name] = value if previous is None else previous + value
+
+    def flush_pending_losses() -> None:
+        if not pending_losses:
+            return
+        names = list(pending_losses)
+        values = torch.stack([pending_losses[name].reshape(()) for name in names]).tolist()
+        for name, value in zip(names, values):
+            running_losses[name] = running_losses.get(name, 0.0) + value
+        pending_losses.clear()
+
     if args.resume is not None:
         resume_state = load_training_state(
             args.resume,
@@ -2393,6 +2415,7 @@ def main() -> None:
         name: str | None = None,
         validation_metrics: Dict[str, Any] | None = None,
     ) -> None:
+        flush_pending_losses()
         distributed_rng_states = distributed.gather_rng_states()
         if distributed.is_main:
             save_checkpoint(
@@ -2520,9 +2543,8 @@ def main() -> None:
                         )
                 with step_profiler.section("backward"):
                     (losses["loss"] / group_size).backward()
-            with step_profiler.section("loss readback (sync)"):
-                for name, value in losses.items():
-                    running_losses[name] = running_losses.get(name, 0.0) + float(value.detach())
+            with step_profiler.section("loss accumulation"):
+                accumulate_losses(losses)
             running_loss_steps += 1
             if not optimizer_boundary:
                 step_profiler.end_batch()
@@ -2547,6 +2569,7 @@ def main() -> None:
 
             step += 1
             if step % args.log_steps == 0:
+                flush_pending_losses()
                 averages = {
                     name: value / running_loss_steps for name, value in running_losses.items()
                 }

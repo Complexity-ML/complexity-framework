@@ -499,20 +499,20 @@ class TRHashObjectDetector(nn.Module):
 
                 target_boxes = image_boxes[:, :4].detach().float()
                 classes = image_boxes[:, 4].long()
-                levels = torch.tensor(
-                    [value[0] for value in metadata], device=device, dtype=torch.long
-                )
-                radii = torch.tensor(
-                    [value[1] for value in metadata], device=device, dtype=torch.float32
-                )
-                requested_top_k = torch.tensor(
-                    [value[2] for value in metadata], device=device, dtype=torch.long
-                )
-                target_grids = torch.tensor(
-                    [grid_sizes[value[0]] for value in metadata],
-                    device=device,
+                # One host-to-device copy for all per-target metadata; the
+                # largest requested top-k is known on the host already.
+                metadata_tensor = torch.tensor(
+                    [
+                        (level, radius, requested, grid_sizes[level])
+                        for level, radius, requested in metadata
+                    ],
                     dtype=torch.float32,
-                )
+                ).to(device, non_blocking=True)
+                levels = metadata_tensor[:, 0].long()
+                radii = metadata_tensor[:, 1]
+                requested_top_k = metadata_tensor[:, 2].long()
+                target_grids = metadata_tensor[:, 3]
+                host_max_top_k = max(value[2] for value in metadata)
 
                 cx, cy, width, height = target_boxes.unbind(-1)
                 center_col = cx[:, None] * target_grids[:, None] - 0.5
@@ -529,18 +529,21 @@ class TRHashObjectDetector(nn.Module):
                 )
                 candidate_mask = same_level & center_mask & inside_box
 
+                # Targets without a candidate fall back to their nearest cell.
+                # Computed for every target and applied through a mask, so no
+                # host synchronization decides whether the branch runs.
                 missing = ~candidate_mask.any(dim=1)
-                if missing.any():
-                    distances = (cols[None, :] - center_col).square() + (
-                        rows[None, :] - center_row
-                    ).square()
-                    distances = distances.masked_fill(~same_level, float("inf"))
-                    has_inside = (same_level & inside_box).any(dim=1)
-                    prefer_inside = has_inside[:, None] & ~inside_box
-                    distances = distances.masked_fill(prefer_inside, float("inf"))
-                    fallback_cells = distances.argmin(dim=1)
-                    missing_rows = torch.nonzero(missing, as_tuple=False).flatten()
-                    candidate_mask[missing_rows, fallback_cells[missing_rows]] = True
+                distances = (cols[None, :] - center_col).square() + (
+                    rows[None, :] - center_row
+                ).square()
+                distances = distances.masked_fill(~same_level, float("inf"))
+                has_inside = (same_level & inside_box).any(dim=1)
+                prefer_inside = has_inside[:, None] & ~inside_box
+                distances = distances.masked_fill(prefer_inside, float("inf"))
+                fallback_cells = distances.argmin(dim=1)
+                fallback = torch.zeros_like(candidate_mask)
+                fallback.scatter_(1, fallback_cells[:, None], missing[:, None])
+                candidate_mask = candidate_mask | fallback
 
                 target_xyxy = torch.stack(
                     (
@@ -596,7 +599,7 @@ class TRHashObjectDetector(nn.Module):
                     unique_batches.append((image_index, image_boxes, packed, target_count))
                     continue
 
-                max_top_k = min(num_cells, int(requested_top_k.max().item()))
+                max_top_k = min(num_cells, host_max_top_k)
                 selected_scores, selected_cells = masked_alignment.topk(
                     max_top_k, dim=1, largest=True, sorted=True
                 )
@@ -617,15 +620,24 @@ class TRHashObjectDetector(nn.Module):
                 )
                 winning_scores, winning_targets = score_matrix.max(dim=0)
                 selected_mask = winning_scores >= 0.0
-                selected_cells_final = torch.nonzero(selected_mask, as_tuple=False).flatten()
-                selected_targets = winning_targets[selected_cells_final]
-                quality_target[image_index, selected_cells_final] = quality_matrix[
-                    selected_targets, selected_cells_final
-                ]
-                box_target[image_index, selected_cells_final] = image_boxes[selected_targets, :4]
-                class_target[image_index, selected_cells_final] = classes[selected_targets]
-                target_indices[image_index, selected_cells_final] = selected_targets
-                positive_mask[image_index, selected_cells_final] = True
+                # Masked writes instead of nonzero() indexing: same result,
+                # without a device-to-host synchronization per image.
+                winning_quality = quality_matrix.gather(0, winning_targets[None, :])[0]
+                quality_target[image_index] = torch.where(
+                    selected_mask, winning_quality, quality_target[image_index]
+                )
+                box_target[image_index] = torch.where(
+                    selected_mask[:, None],
+                    image_boxes[winning_targets, :4].to(box_target.dtype),
+                    box_target[image_index],
+                )
+                class_target[image_index] = torch.where(
+                    selected_mask, classes[winning_targets], class_target[image_index]
+                )
+                target_indices[image_index] = torch.where(
+                    selected_mask, winning_targets, target_indices[image_index]
+                )
+                positive_mask[image_index] |= selected_mask
 
         if unique_batches:
             packed_values = torch.cat([value[2] for value in unique_batches], dim=0).cpu().tolist()
@@ -946,9 +958,7 @@ class TRHashObjectDetector(nn.Module):
                 batch_indices,
                 cell_indices,
                 assigned["classes"][positive],
-            ] = assigned[
-                "quality"
-            ][positive].to(raw.dtype)
+            ] = assigned["quality"][positive].to(raw.dtype)
         quality_loss = quality_focal_loss(
             decoded["class_logits"],
             quality_targets,

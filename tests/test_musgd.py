@@ -120,3 +120,25 @@ def test_musgd_exact_checkpoint_resume_restores_optimizer_and_scheduler(tmp_path
     restored_state = restored_optimizer.state[restored_model.projection.weight]
     assert torch.equal(source_state["muon_momentum"], restored_state["muon_momentum"])
     assert torch.equal(source_state["sgd_momentum"], restored_state["sgd_momentum"])
+
+
+def test_musgd_batched_orthogonalization_matches_one_parameter_at_a_time():
+    torch.manual_seed(0)
+    shapes = [(8, 32), (8, 32), (32, 8), (16, 16), (12, 4, 3, 3), (12, 4, 3, 3)]
+    together = [torch.nn.Parameter(torch.randn(*shape)) for shape in shapes]
+    alone = [torch.nn.Parameter(parameter.detach().clone()) for parameter in together]
+    settings = {"lr": 0.02, "momentum": 0.9, "weight_decay": 0.01, "nesterov": True}
+    batched = MuSGD([{"params": together, "use_muon": True, **settings}], muon_weight=0.5)
+    separate = [
+        MuSGD([{"params": [parameter], "use_muon": True, **settings}], muon_weight=0.5)
+        for parameter in alone
+    ]
+    for _ in range(3):
+        for left, right in zip(together, alone):
+            gradient = torch.randn_like(left)
+            left.grad, right.grad = gradient.clone(), gradient.clone()
+        batched.step()
+        for optimizer in separate:
+            optimizer.step()
+    for left, right in zip(together, alone):
+        torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-6)
