@@ -20,7 +20,11 @@ import torch.nn.functional as F
 from .config import TRHashDetectorConfig
 from .head import DecoupledDetectionHead, OneToOnePredictionHead
 from .hierarchical_tower import HierarchicalTRHashVisionTower
-from .losses import distribution_focal_loss, quality_focal_loss
+from .losses import (
+    distribution_focal_loss,
+    quality_focal_loss,
+    quality_focal_loss_with_levels,
+)
 from .neck import CrossScaleFusionNeck
 from .ops import box_iou, class_aware_nms
 from .ops import greedy_nms as greedy_nms
@@ -64,6 +68,13 @@ def complete_iou_loss(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tenso
     with torch.no_grad():
         aspect_weight = aspect_penalty / (1.0 - iou + aspect_penalty).clamp_min(1e-7)
     return 1.0 - iou + center_distance / enclosing_diagonal + aspect_weight * aspect_penalty
+
+
+def _positive_indices(assigned: Dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batch and cell indices of positive cells, computed once per branch."""
+    if "positive_batch_indices" in assigned:
+        return assigned["positive_batch_indices"], assigned["positive_cell_indices"]
+    return torch.nonzero(assigned["positive_mask"], as_tuple=True)
 
 
 class TRHashObjectDetector(nn.Module):
@@ -933,6 +944,7 @@ class TRHashObjectDetector(nn.Module):
         assignment_decoded: Optional[Dict[str, torch.Tensor]] = None,
         target_values: Optional[List[list[list[float]]]] = None,
         unique_per_target: bool = False,
+        level_sizes: Optional[List[int]] = None,
     ) -> tuple[
         Dict[str, torch.Tensor],
         Dict[str, torch.Tensor],
@@ -950,33 +962,56 @@ class TRHashObjectDetector(nn.Module):
             unique_per_target=unique_per_target,
         )
         positive = assigned["positive_mask"]
-        object_weights = self._object_cell_weights(assigned, targets, positive, raw)
-        positive_weights = assigned["quality"] * object_weights * positive
-        num_positive = positive_weights.sum().clamp_min(1.0)
+        # Positive cells as integer indices, computed once: every boolean-mask
+        # index (tensor[positive]) is a host synchronization of its own.
         batch_indices, cell_indices = torch.nonzero(positive, as_tuple=True)
         has_positive = batch_indices.numel() > 0
+        assigned = {
+            **assigned,
+            "positive_batch_indices": batch_indices,
+            "positive_cell_indices": cell_indices,
+        }
+        object_weights = self._object_cell_weights(assigned, targets, has_positive, raw)
+        positive_weights = assigned["quality"] * object_weights * positive
+        num_positive = positive_weights.sum().clamp_min(1.0)
 
         quality_targets = raw.new_zeros(raw.size(0), raw.size(1), self.config.num_classes)
         if has_positive:
             quality_targets[
                 batch_indices,
                 cell_indices,
-                assigned["classes"][positive],
-            ] = assigned["quality"][positive].to(raw.dtype)
-        quality_loss = quality_focal_loss(
-            decoded["class_logits"],
-            quality_targets,
-            beta=self.config.quality_focal_beta,
-            weights=object_weights[..., None],
-        )
+                assigned["classes"][batch_indices, cell_indices],
+            ] = assigned["quality"][batch_indices, cell_indices].to(raw.dtype)
+        level_quality_losses = None
+        if level_sizes is not None:
+            # Main and per-level auxiliary QFL from one dense pass.
+            quality_loss, level_quality_losses = quality_focal_loss_with_levels(
+                decoded["class_logits"],
+                quality_targets,
+                level_sizes,
+                beta=self.config.quality_focal_beta,
+                weights=object_weights[..., None],
+            )
+        else:
+            quality_loss = quality_focal_loss(
+                decoded["class_logits"],
+                quality_targets,
+                beta=self.config.quality_focal_beta,
+                weights=object_weights[..., None],
+            )
 
         pred_boxes = decoded["boxes_cxcywh"]
 
         box_l1_error = F.smooth_l1_loss(pred_boxes, assigned["boxes"], reduction="none").sum(-1)
         box_l1_loss = (box_l1_error * positive_weights).sum() / num_positive
         if has_positive:
-            box_iou_error = complete_iou_loss(pred_boxes[positive], assigned["boxes"][positive])
-            box_iou_loss = (box_iou_error * positive_weights[positive]).sum() / num_positive
+            box_iou_error = complete_iou_loss(
+                pred_boxes[batch_indices, cell_indices],
+                assigned["boxes"][batch_indices, cell_indices],
+            )
+            box_iou_loss = (
+                box_iou_error * positive_weights[batch_indices, cell_indices]
+            ).sum() / num_positive
         else:
             box_iou_loss = raw.sum() * 0.0
         dfl_loss = raw.sum() * 0.0
@@ -1006,11 +1041,13 @@ class TRHashObjectDetector(nn.Module):
                 raw.size(0), raw.size(1), 4, self.config.dfl_bins
             )
             dfl_error = distribution_focal_loss(
-                regression_logits[positive],
-                target_distances[positive],
+                regression_logits[batch_indices, cell_indices],
+                target_distances[batch_indices, cell_indices],
                 reg_max=self.config.reg_max,
             )
-            dfl_loss = (dfl_error * positive_weights[positive]).sum() / num_positive
+            dfl_loss = (
+                dfl_error * positive_weights[batch_indices, cell_indices]
+            ).sum() / num_positive
         box_loss = (
             self.config.box_l1_weight * box_l1_loss
             + self.config.box_iou_weight * box_iou_loss
@@ -1048,21 +1085,25 @@ class TRHashObjectDetector(nn.Module):
             "quality_weight_scale": quality_loss.new_tensor(quality_scale),
             "box_weight_scale": quality_loss.new_tensor(box_scale),
         }
+        if level_quality_losses is not None:
+            losses["level_aux_loss"] = level_quality_losses.mean()
         return losses, assigned, quality_targets, object_weights
 
     def _object_cell_weights(
         self,
         assigned: Dict[str, torch.Tensor],
         targets: List[torch.Tensor],
-        positive: torch.Tensor,
+        has_positive: bool | torch.Tensor,
         raw: torch.Tensor,
     ) -> torch.Tensor:
         weights = raw.new_ones(raw.shape[:2])
-        if not self.config.object_weighting_enabled or not positive.any():
+        if not self.config.object_weighting_enabled:
             return weights
-        batch_indices, cell_indices = torch.nonzero(positive, as_tuple=True)
-        classes = assigned["classes"][positive]
-        areas = assigned["boxes"][positive][:, 2:].prod(dim=-1)
+        batch_indices, cell_indices = _positive_indices(assigned)
+        if not batch_indices.numel():
+            return weights
+        classes = assigned["classes"][batch_indices, cell_indices]
+        areas = assigned["boxes"][batch_indices, cell_indices][:, 2:].prod(dim=-1)
         size_bins = torch.bucketize(
             areas,
             raw.new_tensor((0.02, 0.15)),
@@ -1122,12 +1163,18 @@ class TRHashObjectDetector(nn.Module):
             target_values.append(flat_target_values[cursor : cursor + target_count])
             cursor += target_count
         one_to_many_decoded = self.decode(one_to_many)
+        level_sizes = (
+            [grid * grid for grid in one_to_many_decoded["grid_sizes"]]
+            if self.config.level_aux_loss_weight
+            else None
+        )
         losses, assigned, quality_targets, object_weights = self._compute_branch_loss(
             one_to_many,
             targets,
             training_progress=training_progress,
             decoded=one_to_many_decoded,
             target_values=target_values,
+            level_sizes=level_sizes,
         )
         losses["one_to_many_loss"] = losses["loss"]
         losses["one_to_many_monitor_loss"] = losses["monitor_loss"]
@@ -1159,12 +1206,7 @@ class TRHashObjectDetector(nn.Module):
             )
         auxiliary_total = one_to_many.sum() * 0.0
         if self.config.level_aux_loss_weight:
-            level_aux = self._level_auxiliary_loss(
-                one_to_many_decoded,
-                quality_targets,
-                object_weights,
-            )
-            losses["level_aux_loss"] = level_aux
+            level_aux = losses["level_aux_loss"]
             auxiliary_total = auxiliary_total + self.config.level_aux_loss_weight * level_aux
         if self.config.gate_calibration_loss_weight:
             if auxiliary is None or "class_level_logits" not in auxiliary:
@@ -1193,28 +1235,6 @@ class TRHashObjectDetector(nn.Module):
         losses["monitor_loss"] = losses["monitor_loss"] + auxiliary_total
         return losses
 
-    def _level_auxiliary_loss(
-        self,
-        decoded: Dict[str, torch.Tensor],
-        quality_targets: torch.Tensor,
-        object_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        losses = []
-        offset = 0
-        for grid_size in decoded["grid_sizes"]:
-            cells = grid_size * grid_size
-            level_slice = slice(offset, offset + cells)
-            losses.append(
-                quality_focal_loss(
-                    decoded["class_logits"][:, level_slice],
-                    quality_targets[:, level_slice],
-                    beta=self.config.quality_focal_beta,
-                    weights=object_weights[:, level_slice, None],
-                )
-            )
-            offset += cells
-        return torch.stack(losses).mean()
-
     def _gate_calibration_loss(
         self,
         logits: torch.Tensor,
@@ -1222,13 +1242,15 @@ class TRHashObjectDetector(nn.Module):
         object_weights: torch.Tensor,
         decoded: Dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        positive = assigned["positive_mask"]
-        if not positive.any():
+        batch_indices, cell_indices = _positive_indices(assigned)
+        if not batch_indices.numel():
             return logits.sum() * 0.0
-        batch_indices, cell_indices = torch.nonzero(positive, as_tuple=True)
         levels = decoded["levels"][cell_indices]
-        classes = assigned["classes"][positive]
-        values = assigned["quality"][positive] * object_weights[positive]
+        classes = assigned["classes"][batch_indices, cell_indices]
+        values = (
+            assigned["quality"][batch_indices, cell_indices]
+            * object_weights[batch_indices, cell_indices]
+        )
         targets = logits.new_zeros(logits.shape)
         targets.index_put_(
             (batch_indices, levels, classes),
@@ -1239,35 +1261,39 @@ class TRHashObjectDetector(nn.Module):
         present = totals.squeeze(1) > 0
         distributions = targets / totals.clamp_min(1e-6)
         per_class = -(distributions * logits.log_softmax(dim=1)).sum(dim=1)
-        return per_class[present].mean()
+        # Mean over present classes without a boolean index (host sync).
+        # At least one class is present here, since there is a positive cell.
+        present_count = present.sum().clamp_min(1)
+        return torch.where(present, per_class, per_class.new_zeros(())).sum() / present_count
 
     def _object_contrastive_loss(
         self,
         hidden: torch.Tensor,
         assigned: Dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        positive = assigned["positive_mask"]
-        if positive.sum() < 2 or self.object_contrastive_projection is None:
+        batch_indices, cell_indices = _positive_indices(assigned)
+        if batch_indices.numel() < 2 or self.object_contrastive_projection is None:
             return hidden.sum() * 0.0
         embeddings = F.normalize(
-            self.object_contrastive_projection(hidden[positive]),
+            self.object_contrastive_projection(hidden[batch_indices, cell_indices]),
             dim=-1,
         )
-        labels = assigned["classes"][positive]
+        labels = assigned["classes"][batch_indices, cell_indices]
         similarity = embeddings @ embeddings.transpose(0, 1)
         similarity = similarity / self.config.object_contrastive_temperature
         identity = torch.eye(len(embeddings), device=hidden.device, dtype=torch.bool)
         positive_pairs = labels[:, None].eq(labels[None]) & ~identity
         valid = positive_pairs.any(dim=1)
-        if not valid.any():
-            return hidden.sum() * 0.0
         denominator = torch.logsumexp(similarity.masked_fill(identity, -torch.inf), dim=1)
         log_probabilities = similarity - denominator[:, None]
         per_embedding = -(
             log_probabilities.masked_fill(~positive_pairs, 0.0).sum(dim=1)
             / positive_pairs.sum(dim=1).clamp_min(1)
         )
-        return per_embedding[valid].mean()
+        # Mean over embeddings that have a same-class partner, without a host
+        # sync; 0 (with zero gradient) when none has one.
+        valid_count = valid.sum().clamp_min(1)
+        return torch.where(valid, per_embedding, per_embedding.new_zeros(())).sum() / valid_count
 
     @torch.no_grad()
     def predict_end_to_end(

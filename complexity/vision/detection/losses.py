@@ -74,6 +74,127 @@ class _QualityFocalLossFunction(torch.autograd.Function):
         return logits_gradient, None, None, None
 
 
+class _LeveledQualityFocalLossFunction(torch.autograd.Function):
+    """QFL over all cells plus the same loss restricted to each pyramid level.
+
+    One dense pass gives both the main loss (normalized over every cell) and
+    the per-level auxiliary losses (each normalized over its own cells), so the
+    ``[batch, cells, classes]`` work is not repeated once per level.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        weights: torch.Tensor,
+        beta: float,
+        level_sizes: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        broadcast_weights = torch.broadcast_to(weights, targets.shape)
+        probabilities = logits.sigmoid()
+        modulation = (targets - probabilities).abs().pow(beta)
+        loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        weighted = loss * modulation * broadcast_weights
+        positives = broadcast_weights * (targets > 0)
+        normalizer = positives.sum().clamp_min(1)
+        total = weighted.sum() / normalizer
+        level_losses = []
+        level_normalizers = []
+        for level_weighted, level_positives in zip(
+            weighted.split(level_sizes, dim=1), positives.split(level_sizes, dim=1)
+        ):
+            level_normalizer = level_positives.sum().clamp_min(1)
+            level_normalizers.append(level_normalizer)
+            level_losses.append(level_weighted.sum() / level_normalizer)
+        level_normalizers = torch.stack(level_normalizers)
+        ctx.save_for_backward(logits, targets, weights, normalizer, level_normalizers)
+        ctx.beta = beta
+        ctx.level_sizes = level_sizes
+        return total, torch.stack(level_losses)
+
+    @staticmethod
+    def backward(ctx, total_gradient: torch.Tensor, level_gradients: torch.Tensor):
+        logits, targets, weights, normalizer, level_normalizers = ctx.saved_tensors
+        # d(total)/d(cell) = 1 / N and d(level k)/d(cell in k) = 1 / N_k:
+        # one per-cell factor carries both upstream gradients.
+        per_level = total_gradient / normalizer + level_gradients / level_normalizers
+        cell_scale = torch.repeat_interleave(
+            per_level,
+            torch.tensor(ctx.level_sizes, device=per_level.device),
+            output_size=sum(ctx.level_sizes),
+        )
+        gradient = _qfl_elementwise_gradient(
+            logits, targets, weights, ctx.beta, cell_scale[None, :, None]
+        )
+        return gradient, None, None, None, None
+
+
+def _qfl_elementwise_gradient(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    weights: torch.Tensor,
+    beta: float,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """d(sum(loss * modulation * weights * scale))/d(logits), chunked over classes."""
+
+    broadcast_weights = torch.broadcast_to(weights, targets.shape)
+    logits_gradient = torch.empty_like(logits)
+    class_chunk_size = 32
+    for class_start in range(0, logits.shape[-1], class_chunk_size):
+        class_slice = slice(class_start, min(class_start + class_chunk_size, logits.shape[-1]))
+        chunk_logits = logits[..., class_slice]
+        chunk_targets = targets[..., class_slice]
+        probabilities = chunk_logits.sigmoid()
+        delta = probabilities - chunk_targets
+        absolute_delta = delta.abs()
+        modulation = absolute_delta.pow(beta)
+        if beta == 0.0:
+            modulation_gradient = torch.zeros_like(delta)
+        else:
+            modulation_gradient = (
+                beta
+                * absolute_delta.pow(beta - 1.0)
+                * delta.sign()
+                * probabilities
+                * (1.0 - probabilities)
+            )
+        binary_cross_entropy = F.binary_cross_entropy_with_logits(
+            chunk_logits, chunk_targets, reduction="none"
+        )
+        chunk_gradient = (
+            (delta * modulation + binary_cross_entropy * modulation_gradient)
+            * broadcast_weights[..., class_slice]
+            * scale
+        )
+        logits_gradient[..., class_slice].copy_(chunk_gradient)
+    return logits_gradient
+
+
+def quality_focal_loss_with_levels(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    level_sizes: tuple[int, ...] | list[int],
+    *,
+    beta: float = 2.0,
+    weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quality Focal Loss over all cells and per level (cells along dim 1).
+
+    Returns ``(total, level_losses)``; ``total`` equals ``quality_focal_loss``
+    on the whole tensor and ``level_losses[k]`` equals it on level ``k`` only.
+    """
+
+    if weights is None:
+        weights = logits.new_ones(())
+    if sum(level_sizes) != logits.shape[1]:
+        raise ValueError("level_sizes must add up to the number of cells (dim 1)")
+    return _LeveledQualityFocalLossFunction.apply(
+        logits, targets, weights, beta, tuple(int(size) for size in level_sizes)
+    )
+
+
 def quality_focal_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
