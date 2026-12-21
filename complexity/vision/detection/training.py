@@ -1553,7 +1553,7 @@ def main() -> None:
             "random_erasing_probability": args.random_erasing,
         }
     distributed = DistributedContext.initialize(resolve_device(args.device))
-    if args.compile_mode != "none" and distributed.enabled and args.multi_scale_min is not None:
+    if args.compile_mode != "none" and distributed.enabled and args.multi_scale_min:
         raise ValueError(
             "--compile-mode is not supported with DDP multi-scale training; "
             "use a fixed resolution, one GPU, or --compile-mode none"
