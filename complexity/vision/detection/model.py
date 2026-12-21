@@ -657,6 +657,9 @@ class TRHashObjectDetector(nn.Module):
         if unique_batches:
             packed_values = torch.cat([value[2] for value in unique_batches], dim=0).cpu().tolist()
             packed_cursor = 0
+            match_rows: list[tuple[int, int, int, int]] = []
+            match_quality: list[float] = []
+            box_offset = 0
             for image_index, image_boxes, _, target_count in unique_batches:
                 unique_candidates: Dict[int, list[tuple[int, float, float]]] = {}
                 for target_index in range(target_count):
@@ -689,12 +692,29 @@ class TRHashObjectDetector(nn.Module):
                 for target_index in target_order:
                     match_target(target_index, set())
                 for target_index, (cell_index, _, quality) in target_match.items():
-                    image_box = image_boxes[target_index]
-                    quality_target[image_index, cell_index] = quality
-                    box_target[image_index, cell_index] = image_box[:4]
-                    class_target[image_index, cell_index] = image_box[4].long()
-                    target_indices[image_index, cell_index] = target_index
-                    positive_mask[image_index, cell_index] = True
+                    match_rows.append(
+                        (image_index, cell_index, target_index, box_offset + target_index)
+                    )
+                    match_quality.append(quality)
+                box_offset += target_count
+
+            # One batched write for every matched (image, cell) pair, instead of
+            # five small device writes per target. Matches are one-to-one per
+            # image, so no (image, cell) pair repeats.
+            if match_rows:
+                all_boxes = torch.cat([value[1] for value in unique_batches], dim=0)
+                index_rows = torch.tensor(match_rows, dtype=torch.long).to(
+                    device, non_blocking=True
+                )
+                image_indices, cell_indices, local_targets, global_targets = index_rows.unbind(1)
+                matched_boxes = all_boxes[global_targets]
+                quality_target[image_indices, cell_indices] = torch.tensor(
+                    match_quality, dtype=quality_target.dtype
+                ).to(device, non_blocking=True)
+                box_target[image_indices, cell_indices] = matched_boxes[:, :4].to(box_target.dtype)
+                class_target[image_indices, cell_indices] = matched_boxes[:, 4].long()
+                target_indices[image_indices, cell_indices] = local_targets
+                positive_mask[image_indices, cell_indices] = True
 
         return {
             "quality": quality_target,
