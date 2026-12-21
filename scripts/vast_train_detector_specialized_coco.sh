@@ -208,9 +208,6 @@ COMMAND=(torchrun --standalone --nproc_per_node "$NPROC_PER_NODE"
   --random-erasing "${RANDOM_ERASING:-0.0}"
   --close-mosaic-epochs "${CLOSE_MOSAIC_EPOCHS:-10}"
   --packed-epochs "${PACKED_EPOCHS:-1}"
-  --multi-scale-min 512
-  --multi-scale-max 640
-  --multi-scale-step 32
   --ema-decay 0.9999
   --optimizer musgd
   --musgd-muon-weight 0.528
@@ -234,6 +231,13 @@ COMMAND=(torchrun --standalone --nproc_per_node "$NPROC_PER_NODE"
   --require-triton
   --device cuda
   --seed 3)
+
+# MULTI_SCALE=0 trains at a fixed resolution; required for COMPILE_MODE under DDP.
+if [[ "${MULTI_SCALE:-1}" == "1" ]]; then
+  COMMAND+=(--multi-scale-min 512 --multi-scale-max 640 --multi-scale-step 32)
+fi
+# COMPILE_MODE=default|reduce-overhead|max-autotune compiles the detector with TorchInductor.
+COMMAND+=(--compile-mode "${COMPILE_MODE:-none}")
 
 if [[ "$NECK_NORMALIZED_FUSION" == "1" ]]; then
   COMMAND+=(--neck-normalized-fusion)
