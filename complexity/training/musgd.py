@@ -140,8 +140,10 @@ def zeroth_power_newton_schulz_batched(matrices: torch.Tensor) -> torch.Tensor:
     work = work / work.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-7)
     a, b, c = 3.4445, -4.7750, 2.0315
     for _ in range(5):
-        gram = work @ work.mT
-        work = a * work + (b * gram + c * (gram @ gram)) @ work
+        # Fused forms of b*G + c*G@G and a*X + B@X: three launches per iteration.
+        gram = torch.bmm(work, work.mT)
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        work = torch.baddbmm(work, poly, work, beta=a)
     return work.to(matrices.dtype)
 
 
