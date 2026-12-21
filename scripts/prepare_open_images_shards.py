@@ -90,14 +90,41 @@ def chunks(images, size):
         yield batch
 
 
-def download_image(split: str, image_id: str, target: Path, retries: int) -> tuple[int, int]:
+def shrink_jpeg(payload: bytes, max_side: int, quality: int) -> tuple[bytes, int, int]:
+    """Downscale so the longest side is at most ``max_side``; smaller images are kept as-is.
+
+    Boxes stay correct because annotations are rebuilt from the stored size:
+    Open Images coordinates are normalized, and COCO pixel boxes derive from them.
+    """
+
+    with Image.open(io.BytesIO(payload)) as image:
+        width, height = image.size
+        if not max_side or max(width, height) <= max_side:
+            return payload, width, height
+        scale = max_side / max(width, height)
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        # JPEG draft mode decodes at 1/2, 1/4 or 1/8 scale first: much faster.
+        image.draft("RGB", size)
+        image = image.convert("RGB").resize(size, Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=quality, optimize=False)
+        return output.getvalue(), size[0], size[1]
+
+
+def download_image(
+    split: str,
+    image_id: str,
+    target: Path,
+    retries: int,
+    max_side: int = 0,
+    quality: int = 90,
+) -> tuple[int, int]:
     url = IMAGE_URL.format(split=split, image_id=image_id)
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 payload = response.read()
-            with Image.open(io.BytesIO(payload)) as image:
-                width, height = image.size
+            payload, width, height = shrink_jpeg(payload, max_side, quality)
             # Write then rename: a killed process never leaves a truncated .jpg.
             partial = target.with_suffix(".jpg.part")
             partial.write_bytes(payload)
@@ -167,9 +194,19 @@ def build_shard(split, shard_index, batch, split_root, categories, label_to_id, 
         if target.is_file():
             size = complete_image_size(target)
             if size is not None:
+                if args.max_side and max(size) > args.max_side:
+                    payload, width, height = shrink_jpeg(
+                        target.read_bytes(), args.max_side, args.jpeg_quality
+                    )
+                    partial = target.with_suffix(".jpg.part")
+                    partial.write_bytes(payload)
+                    partial.replace(target)
+                    return width, height
                 return size
             target.unlink(missing_ok=True)
-        return download_image(split, image_id, target, args.retries)
+        return download_image(
+            split, image_id, target, args.retries, args.max_side, args.jpeg_quality
+        )
 
     started = time.time()
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
@@ -264,6 +301,18 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=int(os.environ.get("OI_WORKERS", 64)))
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument(
+        "--max-side",
+        type=int,
+        default=0,
+        help=(
+            "downscale images whose longest side exceeds this (e.g. 1024 for "
+            "640 px training with a 1280 Mosaic canvas); 0 keeps originals"
+        ),
+    )
+    parser.add_argument(
+        "--jpeg-quality", type=int, default=90, help="JPEG quality for downscaled images"
+    )
+    parser.add_argument(
         "--keep-group-boxes",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -278,6 +327,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.shard_size <= 0 or args.workers <= 0:
         parser.error("--shard-size and --workers must be positive")
+    if args.max_side < 0 or not 1 <= args.jpeg_quality <= 100:
+        parser.error("--max-side must be >= 0 and --jpeg-quality in [1, 100]")
     if args.num_procs <= 0 or not 0 <= args.proc_index < args.num_procs:
         parser.error("--proc-index must be in [0, --num-procs)")
 

@@ -43,6 +43,12 @@ def _normalize_image(image: Image.Image) -> torch.Tensor:
     return (pixels - 0.5) / 0.5
 
 
+def _uint8_image(image: Image.Image) -> torch.Tensor:
+    """``[3, H, W]`` uint8 pixels: a quarter of the float32 host-to-device traffic."""
+
+    return torch.from_numpy(np.ascontiguousarray(np.array(image))).permute(2, 0, 1).contiguous()
+
+
 class SyntheticShapesDataset(Dataset):
     """Procedurally generated shape-detection task: no external data required.
 
@@ -137,9 +143,12 @@ class CocoDetectionDataset(Dataset):
         close_mosaic_epochs: int = 0,
         mosaic_tiles: int = 4,
         mosaic_canvas_size: int = 0,
+        output_uint8: bool = False,
     ):
         if image_backend not in IMAGE_BACKENDS:
             raise ValueError(f"unsupported image backend: {image_backend}")
+        if return_metadata and output_uint8:
+            raise ValueError("metadata-returning COCO datasets emit normalized float images")
         if return_metadata and (
             augmentation is not None
             or any(
@@ -157,6 +166,7 @@ class CocoDetectionDataset(Dataset):
         self.image_size = image_size
         self.image_backend = image_backend
         self.return_metadata = return_metadata
+        self.output_uint8 = bool(output_uint8)
         self.augmenter = DetectionAugmenter(
             image_size,
             mode=augmentation,
@@ -307,6 +317,8 @@ class CocoDetectionDataset(Dataset):
             }
             return _normalize_image(image), targets, metadata
         image, targets = self.augmenter(index, len(self), self._load_raw)
+        if self.output_uint8:
+            return _uint8_image(image), targets
         return _normalize_image(image), targets
 
 
@@ -704,10 +716,12 @@ class YoloDetectionDataset(Dataset):
         close_mosaic_epochs: int = 0,
         mosaic_tiles: int = 4,
         mosaic_canvas_size: int = 0,
+        output_uint8: bool = False,
     ):
         self.images_dir = Path(images_dir)
         self.labels_dir = Path(labels_dir)
         self.image_size = image_size
+        self.output_uint8 = bool(output_uint8)
         if image_backend not in IMAGE_BACKENDS:
             raise ValueError(f"unsupported image backend: {image_backend}")
         self.image_backend = image_backend
@@ -770,6 +784,8 @@ class YoloDetectionDataset(Dataset):
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
         image, targets = self.augmenter(index, len(self), self._load_raw)
+        if self.output_uint8:
+            return _uint8_image(image), targets
         return _normalize_image(image), targets
 
 

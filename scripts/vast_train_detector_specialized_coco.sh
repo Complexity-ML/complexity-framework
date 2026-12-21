@@ -189,6 +189,8 @@ COMMAND=(torchrun --standalone --nproc_per_node "$NPROC_PER_NODE"
   --assignment-top-k 8
   --augmentation "${AUGMENTATION:-strong}"
   --augmentation-backend "${AUGMENTATION_BACKEND:-albumentations}"
+  --augmentation-device "${AUGMENTATION_DEVICE:-cpu}"
+  --gpu-mosaic-pool-batches "${GPU_MOSAIC_POOL_BATCHES:-0}"
   --image-backend "${IMAGE_BACKEND:-opencv}"
   --mosaic "$MOSAIC_VALUE"
   --mosaic-tiles "${MOSAIC_TILES:-4}"

@@ -37,6 +37,7 @@ from .data import (
     YoloDetectionDataset,
     collate_detection,
 )
+from .gpu_augmentations import GPUDetectionAugmenter
 from .distributed import DistributedContext
 from .ema import ModelEMA
 from .metrics import DetectionMetricsAccumulator
@@ -386,6 +387,34 @@ def parse_args() -> argparse.Namespace:
         choices=("native", "albumentations"),
         default="native",
         help="box-aware per-image augmentation backend",
+    )
+    parser.add_argument(
+        "--augmentation-device",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help=(
+            "cpu: DataLoader workers run the full recipe (Mosaic decodes "
+            "--mosaic-tiles images per sample). gpu: workers only decode and "
+            "letterbox each image once; Mosaic, flip, color, scale/translate, "
+            "MixUp and random erasing run batched on the training device "
+            "(CUDA or MPS), building Mosaic canvases from images already there"
+        ),
+    )
+    parser.add_argument(
+        "--gpu-mosaic-pool-batches",
+        type=int,
+        default=0,
+        help=(
+            "earlier batches kept on the device as extra Mosaic sources with "
+            "--augmentation-device gpu; 0 keeps resumed runs bitwise "
+            "reproducible, >0 adds diversity for small batches"
+        ),
+    )
+    parser.add_argument(
+        "--gpu-mosaic-chunk-size",
+        type=int,
+        default=16,
+        help="Mosaic canvases assembled at once on the device (bounds peak memory)",
     )
     parser.add_argument(
         "--image-backend",
@@ -1486,6 +1515,43 @@ def format_loss_metrics_for_logging(averages: Mapping[str, float]) -> Dict[str, 
 def main() -> None:
     args = parse_args()
     provenance = resolve_initialization_provenance(args)
+    gpu_augmentation = args.augmentation_device == "gpu"
+    if gpu_augmentation:
+        unsupported_sources = {
+            "--video-annotations": getattr(args, "video_annotations", None),
+            "--hf-detection-dataset": getattr(args, "hf_detection_dataset", None),
+        }
+        named = [flag for flag, value in unsupported_sources.items() if value is not None]
+        if named:
+            raise ValueError(
+                "--augmentation-device gpu supports random-access COCO/YOLO datasets; "
+                "remove " + ", ".join(named)
+            )
+        if args.copy_paste:
+            raise ValueError("--augmentation-device gpu does not implement --copy-paste yet")
+        if args.gpu_mosaic_pool_batches < 0:
+            raise ValueError("--gpu-mosaic-pool-batches must be non-negative")
+        if args.gpu_mosaic_chunk_size < 1:
+            raise ValueError("--gpu-mosaic-chunk-size must be positive")
+        # Workers decode + letterbox once and ship uint8; the device does the rest.
+        worker_augmentation: Dict[str, Any] = {
+            "augmentation": None,
+            "augmentation_backend": "native",
+            "mosaic_probability": 0.0,
+            "mixup_probability": 0.0,
+            "copy_paste_probability": 0.0,
+            "random_erasing_probability": 0.0,
+            "output_uint8": True,
+        }
+    else:
+        worker_augmentation = {
+            "augmentation": args.augmentation,
+            "augmentation_backend": args.augmentation_backend,
+            "mosaic_probability": args.mosaic,
+            "mixup_probability": args.mixup,
+            "copy_paste_probability": args.copy_paste,
+            "random_erasing_probability": args.random_erasing,
+        }
     distributed = DistributedContext.initialize(resolve_device(args.device))
     if args.compile_mode != "none" and distributed.enabled and args.multi_scale_min is not None:
         raise ValueError(
@@ -1650,18 +1716,13 @@ def main() -> None:
             args.yolo_images,
             args.yolo_labels,
             image_size=args.image_size,
-            augmentation=args.augmentation,
-            augmentation_backend=args.augmentation_backend,
             image_backend=args.image_backend,
             seed=args.seed,
-            mosaic_probability=args.mosaic,
-            mixup_probability=args.mixup,
-            copy_paste_probability=args.copy_paste,
-            random_erasing_probability=args.random_erasing,
             total_epochs=args.epochs,
             close_mosaic_epochs=args.close_mosaic_epochs,
             mosaic_tiles=args.mosaic_tiles,
             mosaic_canvas_size=args.mosaic_canvas_size,
+            **worker_augmentation,
         )
         validation_paths = (
             args.validation_yolo_images,
@@ -1711,18 +1772,13 @@ def main() -> None:
             args.annotations,
             args.images,
             image_size=args.image_size,
-            augmentation=args.augmentation,
-            augmentation_backend=args.augmentation_backend,
             image_backend=args.image_backend,
             seed=args.seed,
-            mosaic_probability=args.mosaic,
-            mixup_probability=args.mixup,
-            copy_paste_probability=args.copy_paste,
-            random_erasing_probability=args.random_erasing,
             total_epochs=args.epochs,
             close_mosaic_epochs=args.close_mosaic_epochs,
             mosaic_tiles=args.mosaic_tiles,
             mosaic_canvas_size=args.mosaic_canvas_size,
+            **worker_augmentation,
         )
         epoch_dataset = dataset
         num_classes = dataset.num_classes
@@ -1774,7 +1830,7 @@ def main() -> None:
         raise ValueError("official COCO evaluation requires a COCO validation dataset")
     if official_coco_evaluation and args.eval_max_detections != 100:
         raise ValueError("official comparable COCO evaluation requires --eval-max-detections 100")
-    if args.augmentation_backend == "albumentations" and not isinstance(
+    if not gpu_augmentation and args.augmentation_backend == "albumentations" and not isinstance(
         epoch_dataset, (CocoDetectionDataset, YoloDetectionDataset)
     ):
         raise ValueError("Albumentations currently supports random-access COCO/YOLO datasets")
@@ -1782,8 +1838,27 @@ def main() -> None:
     LOGGER.info(
         "Detection data backends: images=%s augmentation=%s evaluation=%s",
         args.image_backend,
-        args.augmentation_backend,
+        "gpu-batched" if gpu_augmentation else args.augmentation_backend,
         resolved_eval_backend,
+    )
+    device_augmenter = (
+        GPUDetectionAugmenter(
+            args.image_size,
+            mode=args.augmentation,
+            seed=args.seed,
+            mosaic_probability=args.mosaic,
+            mixup_probability=args.mixup,
+            random_erasing_probability=args.random_erasing,
+            total_epochs=args.epochs,
+            close_mosaic_epochs=args.close_mosaic_epochs,
+            mosaic_tiles=args.mosaic_tiles,
+            mosaic_canvas_size=args.mosaic_canvas_size,
+            pool_batches=args.gpu_mosaic_pool_batches,
+            mosaic_chunk_size=args.gpu_mosaic_chunk_size,
+            rank=distributed.rank,
+        )
+        if gpu_augmentation
+        else None
     )
     multi_scale_max = args.multi_scale_max or args.image_size
     multi_scale_step = args.multi_scale_step or args.patch_size
@@ -2221,6 +2296,8 @@ def main() -> None:
         "min_lr_ratio": args.min_lr_ratio,
         "augmentation": args.augmentation,
         "augmentation_backend": args.augmentation_backend,
+        "augmentation_device": args.augmentation_device,
+        "gpu_mosaic_pool_batches": args.gpu_mosaic_pool_batches,
         "image_backend": args.image_backend,
         "eval_backend": resolved_eval_backend,
         "eval_max_detections": args.eval_max_detections,
@@ -2350,6 +2427,9 @@ def main() -> None:
             train_sampler.set_epoch(epoch)
         else:
             shuffle_generator.manual_seed(args.seed + epoch)
+        if device_augmenter is not None:
+            device_augmenter.set_epoch(epoch)
+            device_augmenter.reset_pool()
         loader_iterator = iter(loader)
         batches_to_skip = start_batch if epoch == start_epoch else 0
         for _ in range(batches_to_skip):
@@ -2374,6 +2454,12 @@ def main() -> None:
                 accumulation_steps=accumulation_steps,
             )
             pixel_values = pixel_values.to(device, non_blocking=device.type == "cuda")
+            if device_augmenter is not None:
+                pixel_values, targets = device_augmenter(
+                    pixel_values,
+                    [target.to(device, non_blocking=device.type == "cuda") for target in targets],
+                    batch_index=batch_index,
+                )
             if args.multi_scale_min:
                 choices = range(
                     args.multi_scale_min,

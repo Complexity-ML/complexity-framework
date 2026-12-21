@@ -141,6 +141,41 @@ omitted.
 learning rate than the shared tower and detection heads; the default `1.0`
 keeps a single learning rate for controlled comparisons.
 
+## Augment on the training device
+
+With `--mosaic-tiles 16`, the CPU recipe decodes sixteen source images for
+every Mosaic sample, so DataLoader workers usually limit throughput long
+before a small detector saturates the GPU. `--augmentation-device gpu` moves
+the recipe onto the device that trains the model (CUDA or Apple MPS):
+
+- workers only decode and letterbox each image once and ship it as `uint8`
+  (a quarter of the float32 host-to-device traffic);
+- Mosaic canvases are assembled on the device from images already in the
+  batch, so each decoded image feeds many Mosaic samples;
+- horizontal flip, brightness/contrast/saturation, the `strong` scale/translate,
+  grayscale and blur, MixUp and random erasing run batched in the same order
+  as the CPU recipe, with box-aware target updates.
+
+```bash
+complexity vision train detector -- --augmentation-device gpu \
+  --mosaic 1.0 --mosaic-tiles 16 --mosaic-canvas-size 1280 ...
+```
+
+Random draws come from a CPU generator seeded by seed, epoch, batch index and
+rank, so a resumed run replays the same augmentation. Mosaic sources are drawn
+from the current batch; `--gpu-mosaic-pool-batches N` also keeps the previous
+`N` batches on the device for more diversity with small batches, at the cost
+of bitwise-exact resume for the first batches after a restart.
+`--gpu-mosaic-chunk-size` bounds peak memory while canvases are assembled.
+
+The GPU path supports random-access COCO and YOLO datasets. It ignores
+`--augmentation-backend` (Albumentations stays CPU-only) and does not yet
+implement `--copy-paste`. Measure it on the target machine with
+`python scripts/check_gpu_augmentation_throughput.py --device mps` (or `cuda`).
+Compare accuracy against the CPU recipe under the same protocol before using
+it for a release run: Mosaic tiles are drawn within a batch rather than from
+the whole dataset, and scale/translate acts on the letterboxed image.
+
 ## Fine-tune a detector on a new label set
 
 `--detector-checkpoint` implements YOLO-style detector transfer. It keeps all
