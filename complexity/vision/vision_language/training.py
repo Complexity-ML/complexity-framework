@@ -433,8 +433,10 @@ def main() -> None:
             scaled_loss = loss / args.gradient_accumulation
         scaled_loss.backward()
         micro_step += 1
-        running_loss += float(loss.detach())
-        last_loss = float(loss.detach())
+        # Device-side accumulation: float(loss) here would wait for the GPU
+        # on every micro-step. Values are read only when logging.
+        running_loss = running_loss + loss.detach().float()
+        last_loss = loss.detach()
         running_samples += pixels.size(0) * world_size
         if micro_step % args.gradient_accumulation:
             continue
@@ -446,7 +448,7 @@ def main() -> None:
         progress.update(1)
         if rank == 0 and step % args.log_steps == 0:
             elapsed = time.monotonic() - started
-            average_loss = running_loss / args.log_steps
+            average_loss = float(running_loss) / args.log_steps
             throughput = running_samples / max(elapsed, 1e-6)
             progress.set_postfix(
                 loss=f"{average_loss:.4f}",
@@ -482,6 +484,7 @@ def main() -> None:
                 args.keep_checkpoints,
             )
 
+    last_loss = float(last_loss)
     if rank == 0:
         elapsed = time.monotonic() - started
         summary = {

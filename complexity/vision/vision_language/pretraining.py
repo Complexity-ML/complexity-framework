@@ -575,7 +575,7 @@ def main() -> None:
                 batch_in_epoch=batch_in_epoch,
                 step=step,
                 best_accuracy=best_accuracy,
-                running_loss=running_loss,
+                running_loss=float(running_loss),
                 running_loss_steps=running_loss_steps,
                 total_epochs=args.epochs,
                 steps_per_epoch=len(train_loader),
@@ -625,11 +625,12 @@ def main() -> None:
             optimizer.step()
             scheduler.step()
             step += 1
-            running_loss += float(loss.detach())
+            # Device-side accumulation, read only when logging or checkpointing.
+            running_loss = running_loss + loss.detach().float()
             running_loss_steps += 1
             if step % args.log_steps == 0:
                 average_loss = distributed.mean_scalars(
-                    {"loss": running_loss / max(running_loss_steps, 1)}
+                    {"loss": float(running_loss) / max(running_loss_steps, 1)}
                 )["loss"]
                 current_lrs = named_learning_rates(optimizer)
                 record = {
