@@ -85,7 +85,11 @@ def sort_tokens_by_expert(
     sorted_expert_ids, sorted_indices = torch.sort(expert_ids)
     sorted_tokens = tokens[sorted_indices]
 
-    expert_counts = torch.bincount(expert_ids, minlength=num_experts)
+    # Fixed-size count: bincount has a data-dependent output shape, which
+    # breaks torch.compile graphs (and, inside a loop of blocks, sent the
+    # whole vision tower back to eager). Expert ids are in [0, num_experts).
+    expert_counts = torch.zeros(num_experts, dtype=torch.long, device=tokens.device)
+    expert_counts.scatter_add_(0, expert_ids.long(), torch.ones_like(expert_ids, dtype=torch.long))
     expert_offsets = torch.zeros(num_experts + 1, dtype=torch.long, device=tokens.device)
     expert_offsets[1:] = torch.cumsum(expert_counts, dim=0)
 
