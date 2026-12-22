@@ -526,6 +526,92 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def detector_config_from_args(
+    args: argparse.Namespace, *, num_classes: int, device_type: str
+) -> TRHashDetectorConfig:
+    """Build the detector architecture/loss config exactly as training does."""
+
+    vision_precision = args.vision_precision
+    if vision_precision == "auto":
+        vision_precision = "fp32" if device_type == "mps" else "bf16"
+    return TRHashDetectorConfig(
+        vision_key_value_heads=args.key_value_heads,
+        architecture_version=args.architecture_version,
+        image_size=args.image_size,
+        patch_size=args.patch_size,
+        vision_hidden_size=args.vision_hidden_size,
+        vision_layers=args.vision_layers,
+        vision_heads=args.vision_heads,
+        vision_num_experts=args.vision_num_experts,
+        vision_top_k=args.vision_top_k,
+        vision_shared_width=(
+            args.vision_shared_width if args.vision_shared_width is not None else None
+        ),
+        vision_expert_width=(
+            args.vision_expert_width if args.vision_expert_width is not None else None
+        ),
+        vision_stage_depths=tuple(args.vision_stage_depths),
+        vision_window_size=args.vision_window_size,
+        vision_precision=vision_precision,
+        num_classes=num_classes,
+        multi_scale=not args.single_scale,
+        p2_head=args.p2_head,
+        neck_mode=args.neck_mode,
+        neck_normalized_fusion=args.neck_normalized_fusion,
+        neck_repeats=args.neck_repeats,
+        dynamic_assignment=not args.static_assignment,
+        assignment_top_k=args.assignment_top_k,
+        stal_enabled=not args.no_stal,
+        progressive_loss_enabled=not args.no_progressive_loss,
+        reg_max=args.reg_max,
+        head_hidden_size=args.head_hidden_size,
+        head_spatial_mixing=args.head_spatial_mixing,
+        regression_logit_scale=args.regression_logit_scale,
+        dfl_loss_weight=args.dfl_loss_weight,
+        quality_focal_beta=args.quality_focal_beta,
+        end_to_end=args.end_to_end,
+        one_to_one_loss_weight=args.one_to_one_loss_weight,
+        one_to_one_loss_start=args.one_to_one_loss_start,
+        one_to_one_shared_gradient_scale=args.one_to_one_shared_gradient_scale,
+        box_loss_weight=args.box_loss_weight,
+        quality_loss_weight=args.quality_loss_weight,
+        box_l1_weight=args.box_l1_weight,
+        box_iou_weight=args.box_iou_weight,
+        level_adapters_enabled=args.level_adapters,
+        level_adapter_ratio=args.level_adapter_ratio,
+        class_level_hash_gate_enabled=args.class_level_hash_gate,
+        class_level_gate_temperature=args.class_level_gate_temperature,
+        object_weighting_enabled=args.object_weighting,
+        object_weighting_beta=args.object_weighting_beta,
+        object_weighting_max=args.object_weighting_max,
+        level_aux_loss_weight=args.level_aux_loss_weight,
+        gate_calibration_loss_weight=args.gate_calibration_loss_weight,
+        object_contrastive_loss_weight=args.object_contrastive_loss_weight,
+        object_contrastive_temperature=args.object_contrastive_temperature,
+        object_contrastive_dim=args.object_contrastive_dim,
+        video_motion_enabled=args.video_motion,
+        video_motion_hidden_size=args.video_motion_hidden_size,
+        video_motion_scale_init=args.video_motion_scale_init,
+    )
+
+
+def finetuning_config_mismatches(
+    source: TRHashDetectorConfig, target: TRHashDetectorConfig, *, class_map: bool
+) -> list[str]:
+    """Config keys that differ between a fine-tuning source and target.
+
+    The label space may change only through an explicit ``--class-map``, which
+    transfers the mapped classification rows; everything else must match.
+    """
+
+    target_values = target.to_dict()
+    return sorted(
+        key
+        for key, value in source.to_dict().items()
+        if target_values.get(key) != value and not (class_map and key == "num_classes")
+    )
+
+
 def resolve_initialization_provenance(args: argparse.Namespace) -> Dict[str, object]:
     """Validate initialization policy and return immutable checkpoint provenance."""
 
@@ -1933,67 +2019,8 @@ def main() -> None:
         else None
     )
 
-    vision_precision = args.vision_precision
-    if vision_precision == "auto":
-        vision_precision = "fp32" if device.type == "mps" else "bf16"
-    config = TRHashDetectorConfig(
-        vision_key_value_heads=args.key_value_heads,
-        architecture_version=args.architecture_version,
-        image_size=args.image_size,
-        patch_size=args.patch_size,
-        vision_hidden_size=args.vision_hidden_size,
-        vision_layers=args.vision_layers,
-        vision_heads=args.vision_heads,
-        vision_num_experts=args.vision_num_experts,
-        vision_top_k=args.vision_top_k,
-        vision_shared_width=(
-            args.vision_shared_width if args.vision_shared_width is not None else None
-        ),
-        vision_expert_width=(
-            args.vision_expert_width if args.vision_expert_width is not None else None
-        ),
-        vision_stage_depths=tuple(args.vision_stage_depths),
-        vision_window_size=args.vision_window_size,
-        vision_precision=vision_precision,
-        num_classes=num_classes,
-        multi_scale=not args.single_scale,
-        p2_head=args.p2_head,
-        neck_mode=args.neck_mode,
-        neck_normalized_fusion=args.neck_normalized_fusion,
-        neck_repeats=args.neck_repeats,
-        dynamic_assignment=not args.static_assignment,
-        assignment_top_k=args.assignment_top_k,
-        stal_enabled=not args.no_stal,
-        progressive_loss_enabled=not args.no_progressive_loss,
-        reg_max=args.reg_max,
-        head_hidden_size=args.head_hidden_size,
-        head_spatial_mixing=args.head_spatial_mixing,
-        regression_logit_scale=args.regression_logit_scale,
-        dfl_loss_weight=args.dfl_loss_weight,
-        quality_focal_beta=args.quality_focal_beta,
-        end_to_end=args.end_to_end,
-        one_to_one_loss_weight=args.one_to_one_loss_weight,
-        one_to_one_loss_start=args.one_to_one_loss_start,
-        one_to_one_shared_gradient_scale=args.one_to_one_shared_gradient_scale,
-        box_loss_weight=args.box_loss_weight,
-        quality_loss_weight=args.quality_loss_weight,
-        box_l1_weight=args.box_l1_weight,
-        box_iou_weight=args.box_iou_weight,
-        level_adapters_enabled=args.level_adapters,
-        level_adapter_ratio=args.level_adapter_ratio,
-        class_level_hash_gate_enabled=args.class_level_hash_gate,
-        class_level_gate_temperature=args.class_level_gate_temperature,
-        object_weighting_enabled=args.object_weighting,
-        object_weighting_beta=args.object_weighting_beta,
-        object_weighting_max=args.object_weighting_max,
-        level_aux_loss_weight=args.level_aux_loss_weight,
-        gate_calibration_loss_weight=args.gate_calibration_loss_weight,
-        object_contrastive_loss_weight=args.object_contrastive_loss_weight,
-        object_contrastive_temperature=args.object_contrastive_temperature,
-        object_contrastive_dim=args.object_contrastive_dim,
-        video_motion_enabled=args.video_motion,
-        video_motion_hidden_size=args.video_motion_hidden_size,
-        video_motion_scale_init=args.video_motion_scale_init,
+    config = detector_config_from_args(
+        args, num_classes=num_classes, device_type=device.type
     )
     model = TRHashObjectDetector(config).to(device)
     if config.object_weighting_enabled:
@@ -2072,10 +2099,8 @@ def main() -> None:
             source_config = TRHashDetectorConfig.from_dict(
                 json.loads((args.detector_checkpoint / "config.json").read_text())
             )
-            config_mismatches = sorted(
-                key
-                for key, value in source_config.to_dict().items()
-                if config.to_dict().get(key) != value
+            config_mismatches = finetuning_config_mismatches(
+                source_config, config, class_map=args.class_map is not None
             )
             if config_mismatches:
                 raise ValueError(

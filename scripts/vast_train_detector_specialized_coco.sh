@@ -288,6 +288,11 @@ fi
 if (( ${#FEATURES[@]} )); then
   COMMAND+=("${FEATURES[@]}")
 fi
+if [[ -n "${CLASS_MAP:-}" ]]; then
+  # {target_class_index: source_class_index}: seeds mapped head rows when the
+  # fine-tuning label space differs from the source detector (e.g. Open Images -> COCO).
+  COMMAND+=(--class-map "$CLASS_MAP")
+fi
 if [[ -n "${RESUME_CHECKPOINT:-}" ]]; then
   COMMAND+=(--resume "$RESUME_CHECKPOINT")
   if [[ "${RESUME_RESCHEDULE:-0}" == "1" ]]; then

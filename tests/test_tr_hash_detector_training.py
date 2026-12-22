@@ -1054,3 +1054,32 @@ def test_resume_reschedule_accepts_new_epoch_total_and_applies_new_lr(tmp_path):
             training_options={"lr": 0.02, "planned_optimizer_steps": 120},
             allow_reschedule=True,
         )
+
+
+def test_finetuning_config_allows_label_space_change_only_with_class_map():
+    from complexity.generative.detection.config import TRHashDetectorConfig
+    from complexity.generative.detection.training import finetuning_config_mismatches
+
+    source = TRHashDetectorConfig(num_classes=601)
+    target = TRHashDetectorConfig(num_classes=80)
+    assert finetuning_config_mismatches(source, target, class_map=False) == ["num_classes"]
+    assert finetuning_config_mismatches(source, target, class_map=True) == []
+    other = TRHashDetectorConfig(num_classes=80, box_loss_weight=source.box_loss_weight + 1.0)
+    assert finetuning_config_mismatches(source, other, class_map=True) == ["box_loss_weight"]
+
+
+def test_open_images_to_coco_class_map_covers_all_coco_classes():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "make_open_images_to_coco_class_map.py"
+    spec = importlib.util.spec_from_file_location("oi_coco_map", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    names = [open_images for _, open_images in module.COCO_TO_OPEN_IMAGES]
+    assert len(names) == 80 and len(set(names)) == 80
+    mapping, missing = module.build_class_map(["Unrelated"] + names)
+    assert missing == []
+    assert mapping["0"] == 1 and mapping["79"] == 80
+    _, missing = module.build_class_map(names[1:])
+    assert missing == ["person -> Person"]

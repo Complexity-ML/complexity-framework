@@ -5,6 +5,15 @@ set -euo pipefail
 # component of the detector's pretraining lineage. Do not insert the generic
 # non-Vision refinement stage before this phase. It transfers model/EMA weights
 # and intentionally resets optimizer, scheduler, epoch, step, and RNG state.
+#
+# From the Open Images V7 detector (601 classes -> COCO 80), seed the COCO head
+# rows from the matching Open Images classes:
+#   python scripts/make_open_images_to_coco_class_map.py \
+#     --open-images-classes artifacts/OpenImagesV7/metadata/class-descriptions-boxable.csv \
+#     --output artifacts/open_images_to_coco_class_map.json
+#   DETECTOR_CHECKPOINT=artifacts/detector_open_images_v08_nano_gpu_mosaic/best \
+#   CLASS_MAP=artifacts/open_images_to_coco_class_map.json \
+#   NPROC_PER_NODE=4 bash scripts/vast_finetune_detector_coco_v08_nano.sh
 export TRAINING_PURPOSE=vision-supervised-finetuning
 export DETECTOR_CHECKPOINT="${DETECTOR_CHECKPOINT:-artifacts/detector_coco_v08_nano_o2m/best}"
 export OUTPUT="${OUTPUT:-artifacts/detector_coco_v08_nano_sft}"
@@ -14,7 +23,7 @@ export VISION_HIDDEN_SIZE=128
 export VISION_LAYERS=7
 export VISION_STAGE_DEPTHS="2 2 3"
 export VISION_HEADS=4
-export VISION_NUM_EXPERTS=8
+export VISION_NUM_EXPERTS=4
 export VISION_TOP_K=2
 export VISION_SHARED_WIDTH=216
 export VISION_EXPERT_WIDTH=27
