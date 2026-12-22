@@ -290,6 +290,9 @@ if (( ${#FEATURES[@]} )); then
 fi
 if [[ -n "${RESUME_CHECKPOINT:-}" ]]; then
   COMMAND+=(--resume "$RESUME_CHECKPOINT")
+  if [[ "${RESUME_RESCHEDULE:-0}" == "1" ]]; then
+    COMMAND+=(--resume-reschedule)
+  fi
 fi
 if [[ "${NVFP4:-0}" == "1" ]]; then
   # Backbone tower projections in NVFP4 (RTX 50 / Blackwell + Transformer Engine).

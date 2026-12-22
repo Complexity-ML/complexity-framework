@@ -11,6 +11,9 @@ TRAINING_STATE_FILENAME = "training_state.pt"
 TRAINING_STATE_FORMAT = 1
 
 
+_RESCHEDULABLE_OPTIONS = frozenset({"planned_optimizer_steps"})
+
+
 def _mismatched_options(
     saved: Mapping[str, Any], expected: Mapping[str, Any]
 ) -> list[str]:
@@ -82,8 +85,14 @@ def load_training_state(
     rank: int = 0,
     world_size: int = 1,
     device: torch.device | None = None,
+    allow_reschedule: bool = False,
 ) -> Dict[str, Any]:
-    """Restore optimizer, scheduler, cursor and RNG state from ``checkpoint``."""
+    """Restore optimizer, scheduler, cursor and RNG state from ``checkpoint``.
+
+    ``allow_reschedule`` accepts a different total epoch count (and therefore a
+    different planned optimizer-step horizon). The scheduler keeps its step
+    counter and the new LR lambda applies from the resumed step on.
+    """
 
     path = checkpoint / TRAINING_STATE_FILENAME
     if not path.is_file():
@@ -96,7 +105,7 @@ def load_training_state(
         raise ValueError(
             f"unsupported detector training-state format: {state.get('format_version')!r}"
         )
-    if state.get("total_epochs") != total_epochs:
+    if not allow_reschedule and state.get("total_epochs") != total_epochs:
         raise ValueError(
             "--epochs is the total run target and must match the resumed run "
             f"({total_epochs} != {state.get('total_epochs')})"
@@ -107,6 +116,8 @@ def load_training_state(
             f"({steps_per_epoch} != {state.get('steps_per_epoch')})"
         )
     mismatches = _mismatched_options(state.get("training_options", {}), training_options)
+    if allow_reschedule:
+        mismatches = [key for key in mismatches if key not in _RESCHEDULABLE_OPTIONS]
     if mismatches:
         raise ValueError(
             "exact resume requires unchanged training options; mismatched: "
@@ -124,6 +135,14 @@ def load_training_state(
         raise ValueError(f"distributed rank out of range: {rank}")
     optimizer.load_state_dict(state["optimizer"])
     scheduler.load_state_dict(state["scheduler"])
+    if allow_reschedule and isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR):
+        rescheduled = [
+            base_lr * lr_lambda(scheduler.last_epoch)
+            for lr_lambda, base_lr in zip(scheduler.lr_lambdas, scheduler.base_lrs)
+        ]
+        for group, lr in zip(optimizer.param_groups, rescheduled):
+            group["lr"] = lr
+        scheduler._last_lr = rescheduled
     if distributed_rng_states is not None:
         rng_state = distributed_rng_states[rank]
         torch.set_rng_state(rng_state["torch"])

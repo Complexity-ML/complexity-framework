@@ -129,6 +129,14 @@ def parse_args() -> argparse.Namespace:
         help="Exactly resume model, optimizer, scheduler and data cursor from a checkpoint",
     )
     parser.add_argument(
+        "--resume-reschedule",
+        action="store_true",
+        help=(
+            "with --resume, accept a different --epochs total: the cosine LR schedule is "
+            "recomputed for the new horizon from the resumed step; everything else stays strict"
+        ),
+    )
+    parser.add_argument(
         "--backbone-checkpoint",
         type=Path,
         default=None,
@@ -521,6 +529,8 @@ def parse_args() -> argparse.Namespace:
 def resolve_initialization_provenance(args: argparse.Namespace) -> Dict[str, object]:
     """Validate initialization policy and return immutable checkpoint provenance."""
 
+    if getattr(args, "resume_reschedule", False) and args.resume is None:
+        raise ValueError("--resume-reschedule requires --resume")
     training_purpose = getattr(args, "training_purpose", "detector-pretraining")
     if training_purpose == VISION_SUPERVISED_FINETUNING:
         validate_full_parameter_finetuning(training_purpose)
@@ -2369,6 +2379,7 @@ def main() -> None:
             rank=distributed.rank,
             world_size=distributed.world_size,
             device=device,
+            allow_reschedule=args.resume_reschedule,
         )
         start_epoch = int(resume_state["epoch"])
         start_batch = int(resume_state["batch_in_epoch"])

@@ -973,3 +973,84 @@ def test_detector_transfer_preserves_regression_and_mapped_classes(tmp_path):
         assert torch.equal(final.bias[0], source_final.bias[2])
     assert torch.equal(target.head.classification_heads[0][-1].weight[1], unmapped_weight)
     assert torch.equal(target.head.classification_heads[0][-1].bias[1], unmapped_bias)
+
+
+def test_resume_reschedule_accepts_new_epoch_total_and_applies_new_lr(tmp_path):
+    from complexity.generative.detection.checkpointing import save_training_state
+    from complexity.generative.detection.training import cosine_schedule
+
+    def build(total_steps):
+        param = torch.nn.Parameter(torch.ones(2))
+        optimizer = torch.optim.SGD([param], lr=0.01)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lambda step: cosine_schedule(
+                step, warmup_steps=10, total_steps=total_steps, min_ratio=0.05
+            ),
+        )
+        return param, optimizer, scheduler
+
+    param, optimizer, scheduler = build(total_steps=500)
+    for _ in range(40):
+        optimizer.step()
+        scheduler.step()
+    old_options = {"lr": 0.01, "planned_optimizer_steps": 500}
+    save_training_state(
+        tmp_path,
+        optimizer,
+        scheduler,
+        epoch=4,
+        batch_in_epoch=0,
+        step=40,
+        best_map50=-1.0,
+        running_losses={},
+        running_loss_steps=0,
+        total_epochs=50,
+        steps_per_epoch=10,
+        training_options=old_options,
+    )
+    new_options = {"lr": 0.01, "planned_optimizer_steps": 120}
+
+    _, strict_optimizer, strict_scheduler = build(total_steps=120)
+    with pytest.raises(ValueError, match="--epochs"):
+        load_training_state(
+            tmp_path,
+            strict_optimizer,
+            strict_scheduler,
+            total_epochs=12,
+            steps_per_epoch=10,
+            training_options=new_options,
+        )
+
+    _, optimizer, scheduler = build(total_steps=120)
+    state = load_training_state(
+        tmp_path,
+        optimizer,
+        scheduler,
+        total_epochs=12,
+        steps_per_epoch=10,
+        training_options=new_options,
+        allow_reschedule=True,
+    )
+    assert state["step"] == 40
+    assert scheduler.last_epoch == 40
+    expected = 0.01 * cosine_schedule(40, warmup_steps=10, total_steps=120, min_ratio=0.05)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(expected)
+    assert scheduler.get_last_lr()[0] == pytest.approx(expected)
+    optimizer.step()
+    scheduler.step()
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(
+        0.01 * cosine_schedule(41, warmup_steps=10, total_steps=120, min_ratio=0.05)
+    )
+
+    _, optimizer, scheduler = build(total_steps=120)
+    with pytest.raises(ValueError, match="training options"):
+        load_training_state(
+            tmp_path,
+            optimizer,
+            scheduler,
+            total_epochs=12,
+            steps_per_epoch=10,
+            training_options={"lr": 0.02, "planned_optimizer_steps": 120},
+            allow_reschedule=True,
+        )
